@@ -49,6 +49,7 @@ impl ApplicationLifecycle {
     fn begin_guardian_restart(&self) -> bool {
         self.0.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     }
+    fn begin_intentional_exit(&self) { self.0.store(1, Ordering::SeqCst); }
 }
 struct AppHandle;
 impl AppHandle {
@@ -56,9 +57,25 @@ impl AppHandle {
     fn exit(&self, _: i32) { LIFECYCLE.0.store(2, Ordering::SeqCst); }
 }
 struct RuntimeHostSupervisor;
-impl RuntimeHostSupervisor { fn active(&self) -> RuntimeHost { RuntimeHost } }
+impl RuntimeHostSupervisor {
+    fn active(&self) -> RuntimeHost { RuntimeHost }
+    fn recovery_pending(&self) -> bool { false }
+    fn retire_for_restart(&self) -> Result<(), String> { self.active().shutdown() }
+}
+// These cases exercise health-driven restart, without a worker retirement request.
+fn current_process_birth() -> Option<String> { None }
+struct Value;
+impl Value {
+    fn get(&self, _: &str) -> Option<&Self> { None }
+    fn as_bool(&self) -> Option<bool> { None }
+    fn as_u64(&self) -> Option<u64> { None }
+}
+macro_rules! json { ($($token:tt)*) => { Value } }
 struct RuntimeHost;
 impl RuntimeHost {
+    fn call(&self, _: &str, _: Value) -> Result<Value, String> {
+        unreachable!("No worker retirement is requested in these health-monitor cases")
+    }
     fn is_healthy(&self) -> bool { MODE.load(Ordering::SeqCst) < 3 || TICKS.load(Ordering::SeqCst) > 6 }
     fn ping(&self) -> Result<(), String> {
         if TICKS.load(Ordering::SeqCst) > ${failUntil} { return Ok(()); }

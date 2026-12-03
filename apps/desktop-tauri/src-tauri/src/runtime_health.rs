@@ -173,29 +173,27 @@ fn restart_through_guardian(
         availability.note_runtime_failure("A Runtime retirement is still pending; automatic restart is deferred.");
         return false;
     }
+    if let Err(error) = guardian.prepare_restart(reason) {
+        availability.note_runtime_failure(&format!(
+            "Host Guardian refused managed shell restart: {error}"
+        ));
+        return false;
+    }
     // A missed ping is not evidence that the host's background work is idle.
     // Use the same native transition as a requested restart; it never force-kills.
     if let Err(error) = runtime_supervisor.retire_for_restart() {
+        let _ = guardian.cancel_restart();
         availability.note_runtime_failure(&format!(
             "Host Guardian restart deferred while a Runtime owner is retained: {error}"
         ));
         return false;
     }
-    match guardian.prepare_restart(reason) {
-        Ok(()) if lifecycle.begin_guardian_restart() => {
-            app.exit(GUARDIAN_RESTART_EXIT_CODE);
-            true
-        }
-        Ok(()) => {
-            let _ = guardian.cancel_restart();
-            false
-        }
-        Err(error) => {
-            availability.note_runtime_failure(&format!(
-                "Host Guardian refused managed shell restart: {error}"
-            ));
-            false
-        }
+    if lifecycle.begin_guardian_restart() {
+        app.exit(GUARDIAN_RESTART_EXIT_CODE);
+        true
+    } else {
+        let _ = guardian.cancel_restart();
+        false
     }
 }
 
