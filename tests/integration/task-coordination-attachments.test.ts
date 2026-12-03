@@ -170,7 +170,7 @@ describe("published file references in the existing coordination channel", () =>
     const tools = createTaskGatewayToolDefinitions(f.registry, f.workspace, "fixture");
     for (const name of ["tasks.coordination.send", "tasks.coordination.broadcast", "tasks.coordination.reply"]) {
       const tool = tools.find(value => value.spec.name === name);
-      expect(tool?.spec).toMatchObject({ version: "2.2.0", inputSchema: {
+      expect(tool?.spec).toMatchObject({ version: name === "tasks.coordination.broadcast" ? "2.2.0" : "2.3.0", inputSchema: {
         properties: { attachmentIds: { type: "array", maxItems: 8, uniqueItems: true } },
       } });
       expect(tool?.spec.inputSchema?.required).not.toContain("attachmentIds");

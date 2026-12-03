@@ -29,14 +29,15 @@ function contrast(a: Color, b: Color): number {
 }
 
 describe("V2 React layout foundation", () => {
-  it("keeps four main destinations and five developer destinations in one real disclosure", () => {
-    const sidebar = source("app/shell/Sidebar.tsx");
-    expect([...sidebar.matchAll(/\bnav\("([^"]+)"/gu)].map(match => match[1])).toEqual(["overview", "tasks", "approvals", "settings"]);
-    const tools = sidebar.match(/const TOOLS\b[\s\S]*?=\s*\[([\s\S]*?)\];/u)?.[1] ?? "";
-    expect([...tools.matchAll(/\["([^"]+)",\s*"[^"]+"\]/gu)].map(match => match[1])).toEqual(["terminal", "python", "browser", "computer", "workflows"]);
-    expect(sidebar.match(/<Disclosure\b/gu)).toHaveLength(1);
-    expect(sidebar).toContain('triggerTestId="nav-developer-toggle"');
-    expect(sidebar).toContain('useFeatureState("shell:developer-open", isTool)');
+  it("keeps Workbench destinations and five developer tools in one accessible menu", () => {
+    const menu = source("app/shell/WorkbenchMenu.tsx");
+    expect([...menu.matchAll(/<MenuItem[^>]*?\bid="([^"]+)"/gu)].map(match => match[1]))
+      .toEqual(["overview", "approvals", "history", "tools", "companion", "settings"]);
+    const tools = menu.match(/const tools\b[\s\S]*?=\s*\[([\s\S]*?)\];/u)?.[1] ?? "";
+    expect([...tools.matchAll(/"([^"]+)"/gu)].map(match => match[1])).toEqual(["terminal", "python", "browser", "computer", "workflows"]);
+    expect(menu.match(/<SubmenuTrigger\b/gu)).toHaveLength(1);
+    expect(menu).toContain('data-testid="nav-developer-toggle"');
+    expect(menu).toContain("intents.openTool(id)");
     const disclosure = source("ui/Disclosure.tsx");
     expect(disclosure).toContain("AriaDisclosure");
     expect(disclosure).toContain("DisclosurePanel");
@@ -44,7 +45,7 @@ describe("V2 React layout foundation", () => {
     expect(disclosure).not.toMatch(/<details\b/u);
   });
 
-  it("bounds sidebar/rail widths and keeps bilingual navigation and drawer titles on one line", () => {
+  it("bounds sidebar/rail widths and keeps task and drawer titles on one line", () => {
     const tokens = source("styles/tokens.css");
     const sidebar = Number(token(tokens, "sidebar-w").replace("px", ""));
     const rail = Number(token(tokens, "rail-w").replace("px", ""));
@@ -53,7 +54,7 @@ describe("V2 React layout foundation", () => {
     expect(source("app/shell/shell.css")).toContain("var(--sidebar-w)");
     const truncate = rule(source("styles/foundation.css"), ".sv-truncate");
     for (const declaration of ["min-width: 0", "text-overflow: ellipsis", "white-space: nowrap"]) expect(truncate).toContain(declaration);
-    expect(source("app/shell/Sidebar.tsx")).toContain('className="shell-nav-label sv-truncate"');
+    expect(source("app/shell/SidebarTaskRow.tsx")).toContain('className="sv-truncate">{entry.task.title}');
     const heading = rule(source("ui/panels.css"), ".sv-drawer-title");
     expect(heading).toContain("min-width: 0"); expect(heading).toContain("text-overflow: ellipsis"); expect(heading).toContain("white-space: nowrap");
   });

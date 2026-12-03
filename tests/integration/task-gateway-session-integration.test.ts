@@ -11,6 +11,7 @@ describe("Task Gateway session integration", () => {
     const touchSessionActivity = vi.fn(() => ["task-a"]);
     const closeSession = vi.fn(() => ["task-a"]);
     const registry = {
+      participantStore: () => ({ prepareBindingIntent: vi.fn(), inspectBindingIntent: vi.fn() }),
       touchSessionActivity,
       closeSession,
     } as unknown as TaskRegistry;

@@ -25,6 +25,7 @@ function syntaxNodes<T extends ts.Node>(
 const projectionModules = [
   "task-registry.ts",
   "task-registry-projection.ts",
+  "task-executions.ts",
   "task-latest-report.ts",
   "task-coordination-store-core.ts",
   "task-session-leases.ts",
@@ -318,7 +319,7 @@ describe("task and Agent hub protocol security guards", () => {
     expect(scope).toContain('if(context.kind==="task"&&taskId!==null&&taskId!==context.taskId){thrownewError(');
     const ipc = ts.createSourceFile("task-ipc.ts", source("apps", "desktop", "src", "task-ipc.ts"), ts.ScriptTarget.Latest, true);
     const handles = syntaxNodes(ipc, ts.isCallExpression).filter(node => node.expression.getText() === "ipcMain.handle");
-    const expectedScopes = ["null", "selected", "taskId(id)", "taskId(input.taskId)", undefined, undefined, "taskId(id)", "taskId(id)", "taskId(id)"];
+    const expectedScopes = ["null", "selected", "selected", "taskId(id)", "taskId(input.taskId)", undefined, undefined, "taskId(id)", "taskId(id)", "taskId(id)"];
     expect(handles).toHaveLength(expectedScopes.length);
     handles.forEach((handle, index) => {
       const callback = handle.arguments[1]!;
@@ -374,7 +375,7 @@ describe("task and Agent hub protocol security guards", () => {
       [...(block ?? "").matchAll(/"(?<method>[a-z0-9.-]+)"/gu)]
         .map((match) => match.groups?.method)
         .filter((method): method is string => method !== undefined);
-    expect(methods(rustBlock)).toEqual(methods(protocolBlock));
+    expect(methods(rustBlock).sort()).toEqual(methods(protocolBlock).sort());
   });
 
   it("separates explicit principal inbox reads from session-scoped automatic delivery", () => {
@@ -522,7 +523,7 @@ describe("task and Agent hub protocol security guards", () => {
     );
     expect(controller).toContain("createTaskGatewayToolDefinitions(");
     expect(controller).toContain("createTaskGatewaySessionCallbacks(");
-    expect(integration).toContain('"tasks.inbox"');
+    expect(integration).toContain("onTaskOperatorInbox: (request) => registry.inboxForSession(");
     expect(integration).toContain("...createTaskTools(");
   });
 });

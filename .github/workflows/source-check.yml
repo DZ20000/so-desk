@@ -47,8 +47,8 @@ jobs:
       - run: pnpm typecheck
       - name: Verify Windows protected pairing
         run: pnpm exec vitest run apps/gateway/test/gemini-local-connection.test.ts --reporter=verbose
-      - name: Build native Windows agent
-        run: pnpm --filter @sovereign/desktop run build:native
+      - name: Prepare embedded runtime for Windows integration tests
+        run: pnpm --filter @sovereign/desktop-tauri run prepare:runtime
       - run: pnpm test:demo-continuity
       - run: pnpm test:products
       - run: pnpm test:launchers
@@ -57,8 +57,6 @@ jobs:
         run: pnpm exec vitest run --reporter=dot --exclude tests/integration/desktop-tunnel-routing.test.ts --exclude tests/integration/task-registry-capacity.test.ts
       - name: Run Windows timing-sensitive integration tests serially
         run: pnpm exec vitest run tests/integration/desktop-tunnel-routing.test.ts tests/integration/task-registry-capacity.test.ts --maxWorkers=1 --no-file-parallelism --reporter=dot
-      - name: Prepare embedded runtime
-        run: pnpm --filter @sovereign/desktop-tauri run prepare:runtime
       - name: Run Tauri Rust and recovery tests
         run: pnpm --filter @sovereign/desktop-tauri run test:rust
       - run: pnpm --filter @sovereign/desktop-tauri run build:web

@@ -69,14 +69,14 @@ describe("same-session Task stage summaries",()=>{
     expect(()=>registry.contextSummaries.messages(task.id,request!.id,"other")).toThrow(/owner/);
     expect(registry.detail(task.id).messages.find(m=>m.role==="user")?.acknowledgedAt).toBeNull();
   });
-  it("retains covered originals after normal retention deletes old conversation rows",async()=>{
+  it("retains covered originals in both history and the summary after another page of messages",async()=>{
     const {registry,task,start,work}=await setup();
     registry.addAgentMessage(task.id,"Preserve this original","assistant","agent",undefined,"owner","session");
     work(start,start+60*60_000);
     const [request]=registry.contextSummaries.pending("owner","session");
     registry.contextSummaries.submit(task.id,request!.id,"agent","owner","session","Work completed.");
     for(let i=0;i<505;i++) registry.addAgentMessage(task.id,`Later ${i}`,"assistant","agent",undefined,"owner","session");
-    expect(registry.listMessages({taskId:task.id,limit:500}).some(m=>m.content==="Preserve this original")).toBe(false);
+    expect(registry.listMessages({taskId:task.id,limit:500}).some(m=>m.content==="Preserve this original")).toBe(true);
     expect(registry.contextSummaries.messages(task.id,request!.id,"owner").some(m=>m.content==="Preserve this original")).toBe(true);
   });
   it("supports a time-only stage when no Task messages were written during the work",async()=>{

@@ -127,8 +127,8 @@ describe("Runtime update owner preflight guards", () => {
     expectOrdered(restore, ["acquire_transition", "active_verified_release"]);
     expect(restore).toContain("active_verified_release(&transition)");
     expect(command).toContain("activate_verified_runtime_candidate");
-    expect(command).toContain("cutover_requires_restart");
-    expect(command).toContain("runtime-candidate-authority-unresolved");
+    expect(command).toContain("runtime_candidate_public_error(&manager, error)");
+    expect(command).not.toContain("app.exit(");
     const setupRestore = shell.slice(
       shell.indexOf("restore_active_runtime_candidate(&runtime_updates"),
       shell.indexOf("let runtime_endpoint = RuntimeHostEndpoint::new"),
@@ -137,13 +137,14 @@ describe("Runtime update owner preflight guards", () => {
       owner,
       "pub(crate) fn startup_restore_requires_abort(",
     );
-    expectOrdered(startupAbort, [
-      "is_managed_preflight_failure",
-      "cutover_requires_restart",
-    ]);
+    expect(startupAbort).toContain("is_managed_preflight_failure(error)");
     expectOrdered(setupRestore, [
+      "cutover_recovery_pending(&error) || runtime_supervisor.recovery_pending()",
+      "availability.note_runtime_failure(&error)",
       "startup_restore_requires_abort",
       "recover_to_built_in",
+      "if !startup_recovery_pending",
+      "restore_verified_tool_definitions",
     ]);
     expect(setupRestore).toMatch(
       /startup_restore_requires_abort\(&error\)[\s\S]*return Err/u,

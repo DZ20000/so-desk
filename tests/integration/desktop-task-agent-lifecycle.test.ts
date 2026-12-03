@@ -199,6 +199,8 @@ describe("desktop task and Agent lifecycle", () => {
         "tasks.attachments.read",
         "tasks.attachments.read_image",
         "tasks.claim",
+        "tasks.context.summary.pending",
+        "tasks.context.summary.submit",
         "tasks.coordination.acknowledge",
         "tasks.coordination.acknowledgeThrough",
         "tasks.coordination.broadcast",
@@ -218,6 +220,10 @@ describe("desktop task and Agent lifecycle", () => {
         "tasks.list",
         "tasks.message.send",
         "tasks.messages.list",
+        "tasks.participants.check_in",
+        "tasks.participants.list",
+        "tasks.participants.manage",
+        "tasks.participants.request",
         "tasks.unassign",
         "tasks.update",
       ]);
@@ -307,7 +313,8 @@ describe("desktop task and Agent lifecycle", () => {
       expect(snapshot.projects).toHaveLength(1);
       expect(snapshot.projects[0]).toMatchObject({
         name: "Agent Hub",
-        activeTaskCount: 1,
+        taskCount: 1,
+        activeTaskCount: 0,
         onlineAgentCount: 1,
       });
 

@@ -195,8 +195,10 @@ describe("installer package and cutover recovery", () => {
     expect(script).toContain("await stopInstalledApplication(installedExecutable, initialProcesses)");
     expect(processes).toContain("assertRestartTargetUnchanged(current.snapshot, expected.target)");
     expect(processes).toContain("trackRestartTree(current.snapshot, expected.processes)");
-    expect(processes).toContain("stopRestartTree(remaining.processes)");
-    expect(processes).toContain("await waitForTreeExit(remaining.processes, 10_000)");
+    expect(processes).toContain("await requestGracefulRestartExit(executable, { waitForExitMs: 15_000 })");
+    expect(processes).toContain("await waitForTreeExit(tree, 15_000)");
+    expect(processes).toContain("remaining.processes.length || installerProcessSnapshot(executable).target.shell !== null");
+    expect(processes).not.toContain("stopRestartTree");
     expect(processes).toContain("The selected installed process tree is still running; installation did not start.");
     expect(script + processes).not.toContain("@((Get-Guardians) + (Get-RuntimeHosts))");
   });

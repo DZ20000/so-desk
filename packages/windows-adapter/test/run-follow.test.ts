@@ -188,6 +188,6 @@ it.skipIf(process.platform !== "win32")("finishes an exited launcher while its i
     if (childStarted) await vi.waitFor(async () => expect(await readFile(stoppedFile, "utf8")).toBe("stopped"), { timeout: 2_000 });
     if (runId) await vi.waitFor(() => expect(manager.get(runId!)?.state).not.toBe("running"), { timeout: 2_000 });
     await manager.shutdown();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }, 12_000);

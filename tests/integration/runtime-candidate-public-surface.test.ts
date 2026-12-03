@@ -150,13 +150,9 @@ describe("Runtime candidate signed cutover boundary", () => {
     expect(supervisor).toContain(
       "Signed Runtime candidate cutover is not enabled.",
     );
-    expect(shell).toContain(
-      "runtime_host_supervisor::cutover_requires_restart(&error)",
-    );
-    expect(shell).toContain(
-      'guardian.prepare_restart("runtime-candidate-authority-unresolved")',
-    );
-    expect(shell).toContain("app.exit(GUARDIAN_RESTART_EXIT_CODE)");
+    expect(shell).toContain("cutover_recovery_pending(&error) || runtime_supervisor.recovery_pending()");
+    expect(shell).toContain("if !startup_recovery_pending");
+    expect(supervisor).toContain("self.require_settled_retirements()?");
     expect(supervisor).toContain("fn commit_after_canary");
     expect(supervisor).toContain(
       "resume-active skipped because promoted candidate shutdown was not confirmed.",
