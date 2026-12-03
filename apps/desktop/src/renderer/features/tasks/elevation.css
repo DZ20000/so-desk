@@ -1,0 +1,11 @@
+@layer pages {
+  .task-elevation-pane { flex: 0 1 auto; min-height: 0; max-height: min(38vh, 320px); overflow: auto; padding-block: var(--space-3); scrollbar-gutter: stable; }
+  .task-elevation-pane > h3 { margin-bottom: var(--space-2); }
+  .task-elevation-list { display: grid; gap: var(--space-2); }
+  .task-elevation-request { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-subtle); border-radius: var(--r-sm); background: var(--bg-raised); color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-small); overflow-wrap: anywhere; }
+  .task-elevation-request p { margin: 0; white-space: pre-wrap; }
+  .task-elevation-heading { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: var(--space-1) var(--space-2); }
+  .task-elevation-heading strong, .task-elevation-reason { color: var(--fg-primary); font-weight: var(--weight-strong); }
+  .task-elevation-heading span, .task-elevation-request small { font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .task-elevation-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+}

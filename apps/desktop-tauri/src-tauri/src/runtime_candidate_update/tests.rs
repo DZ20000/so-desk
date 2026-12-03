@@ -60,6 +60,7 @@ fn create_package(
         created_at_unix_ms: now_unix_ms(),
         minimum_shell_version: "1.0.0".into(),
         runtime_protocol_version: CURRENT_RUNTIME_PROTOCOL_VERSION,
+        activation_scope: None,
         component: RuntimeCandidateComponent {
             path: RUNTIME_HOST_FILE.into(),
             size: runtime_bytes.len() as u64,
@@ -131,6 +132,95 @@ fn write_managed_receipt(manager: &RuntimeCandidateUpdateManager, release_id: &s
         canonical_json(&receipt).unwrap(),
     )
     .unwrap();
+}
+
+fn create_tool_package(manager: &RuntimeCandidateUpdateManager, pair: &Ed25519KeyPair, id: &str, sequence: u64) {
+    let bytes = b"// scr.runtime-tool-definitions/v1\nexports.toolDefinitionsUpdate = { protocolVersion: 1, prepare: () => [{ execute: () => 'signed-handler' }] };";
+    let mut candidate = create_package(manager, pair, id, sequence, bytes).envelope;
+    // Absent scope has legacy serialization; the new role is part of signed canonical material.
+    assert!(!String::from_utf8(canonical_json(&candidate.manifest).unwrap()).unwrap().contains("activationScope"));
+    candidate.manifest.activation_scope = Some("tool-definitions".into());
+    candidate.manifest_sha256 = sha256_bytes(&canonical_json(&candidate.manifest).unwrap());
+    candidate.signature = URL_SAFE_NO_PAD.encode(pair.sign(&signature_payload(&candidate.manifest_sha256)));
+    fs::write(manager.inner.inbox_root.join(id).join(ENVELOPE_FILE), canonical_json(&candidate).unwrap()).unwrap();
+}
+
+fn execute_verified_handler(candidate: &VerifiedRuntimeCandidate) -> Result<(), String> {
+    let loader = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-host/dist/tool-definitions-update.js");
+    let mut command = std::process::Command::new("node");
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.args(["--input-type=module", "-e", "import { pathToFileURL } from 'node:url'; const { loadVerifiedToolDefinitions } = await import(pathToFileURL(process.argv[1])); const prepare = await loadVerifiedToolDefinitions({slotRoot:process.argv[2],sha256:process.argv[3]}); if ((await prepare({}))[0].execute() !== 'signed-handler') process.exit(2);"])
+        .arg(loader).arg(candidate.slot_root()).arg(candidate.runtime_script_sha256()).output().map_err(|e| e.to_string())?;
+    if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).into()) }
+}
+
+#[test]
+fn signed_tool_scope_selects_and_reapplies_using_existing_manager_and_exact_byte_loader() {
+    let temp = TempDir::new().unwrap(); let (pair, key) = key_pair();
+    let owner = managed_manager(&temp, vec![key.clone()]);
+    create_tool_package(&owner, &pair, "tools-2", 2);
+    write_managed_receipt(&owner, "tools-2");
+    owner.install_release("tools-2").unwrap();
+    {
+        let transition = owner.acquire_transition().unwrap();
+        let verified = owner.prepare_activation(&transition, "tools-2").unwrap();
+        assert!(verified.tool_definitions_only());
+        owner.select_tool_definitions_and_apply(&transition, &verified, || execute_verified_handler(&verified)).unwrap();
+        let receipt = owner.tool_definitions_activation_receipt(&verified);
+        assert_eq!(receipt.activation_scope, Some("tool-definitions"));
+        assert_eq!(receipt.runtime_replaced, Some(false));
+        assert_eq!(owner.status().active_release_id, None);
+    }
+    drop(owner);
+    let restarted = managed_manager(&temp, vec![key]); let transition = restarted.acquire_transition().unwrap();
+    let mut reapplied = 0;
+    restarted.restore_tool_definitions(&transition, |verified| { execute_verified_handler(verified)?; reapplied += 1; Ok(()) }).unwrap();
+    assert_eq!(reapplied, 1);
+    assert_eq!(restarted.status().selected_tool_definitions_release_id.as_deref(), Some("tools-2"));
+    assert_eq!(restarted.status().active_release_id, None);
+}
+
+#[test]
+fn rejected_tool_selection_restores_previous_intent_and_startup_falls_back_without_loading_tampered_code() {
+    let temp = TempDir::new().unwrap(); let (pair, key) = key_pair(); let owner = manager(&temp, vec![key]);
+    for (id, sequence) in [("tools-2", 2), ("tools-3", 3)] { create_tool_package(&owner, &pair, id, sequence); owner.install_release(id).unwrap(); }
+    let transition = owner.acquire_transition().unwrap();
+    let first = owner.prepare_activation(&transition, "tools-2").unwrap();
+    owner.select_tool_definitions_and_apply(&transition, &first, || Ok(())).unwrap();
+    let second = owner.prepare_activation(&transition, "tools-3").unwrap();
+    assert!(owner.select_tool_definitions_and_apply::<()>(&transition, &second, || Err("Host rejected incompatible handlers".into())).is_err());
+    assert_eq!(owner.status().selected_tool_definitions_release_id.as_deref(), Some("tools-2"));
+    owner.select_tool_definitions_and_apply(&transition, &second, || Ok(())).unwrap();
+    owner.restore_tool_definitions(&transition, |candidate| if candidate.release_id() == "tools-3" { Err("ABI rejected".into()) } else { Ok(()) }).unwrap();
+    assert_eq!(owner.status().selected_tool_definitions_release_id.as_deref(), Some("tools-2"));
+    fs::write(first.slot_root().join(RUNTIME_HOST_FILE), b"tampered").unwrap();
+    let mut executed = false;
+    owner.restore_tool_definitions(&transition, |_| { executed = true; Ok(()) }).unwrap();
+    assert!(!executed); // Global managed-slot preflight also blocks any older slot; keep current trusted Host.
+    assert_eq!(owner.status().selected_tool_definitions_release_id, None);
+    assert_eq!(owner.status().active_release_id, None);
+}
+
+#[test]
+fn full_runtime_commit_clears_tool_subset_only_after_success() {
+    let temp = TempDir::new().unwrap(); let (pair, key) = key_pair(); let owner = manager(&temp, vec![key]);
+    create_tool_package(&owner, &pair, "tools-2", 2); owner.install_release("tools-2").unwrap();
+    let legacy = create_package(&owner, &pair, "runtime-3", 3, b"whole runtime"); owner.install_release("runtime-3").unwrap();
+    let mut explicit_null = serde_json::to_value(&legacy.envelope.manifest).unwrap();
+    explicit_null["activationScope"] = Value::Null;
+    assert!(serde_json::from_value::<RuntimeCandidateManifest>(explicit_null).is_err());
+    let transition = owner.acquire_transition().unwrap();
+    let tools = owner.prepare_activation(&transition, "tools-2").unwrap();
+    owner.select_tool_definitions_and_apply(&transition, &tools, || Ok(())).unwrap();
+    let full = owner.prepare_activation(&transition, "runtime-3").unwrap(); assert!(!full.tool_definitions_only());
+    assert!(owner.commit_activation(&transition, &full, &serde_json::json!({"outcome":"rolled-back"})).is_err());
+    assert_eq!(owner.status().selected_tool_definitions_release_id.as_deref(), Some("tools-2"));
+    owner.commit_activation(&transition, &full, &serde_json::json!({"outcome":"committed", "candidateReleaseId":"runtime-3"})).unwrap();
+    assert_eq!(owner.status().selected_tool_definitions_release_id, None);
+    assert_eq!(owner.status().active_release_id.as_deref(), Some("runtime-3"));
 }
 
 #[test]

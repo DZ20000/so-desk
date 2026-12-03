@@ -154,7 +154,9 @@ async function callTool<T>(
   expect(body.result?.isError).not.toBe(true);
   const text = body.result?.content?.find((item) => item.type === "text")?.text;
   expect(text).toEqual(expect.any(String));
-  return JSON.parse(text ?? "null") as T;
+  expect(body.result?.structuredContent).toHaveProperty("result");
+  expect(text?.startsWith(JSON.stringify(body.result?.structuredContent?.result, null, 2))).toBe(true);
+  return body.result?.structuredContent?.result as T;
 }
 
 describe("desktop task and Agent lifecycle", () => {
@@ -194,7 +196,11 @@ describe("desktop task and Agent lifecycle", () => {
           .map((tool) => tool.name)
           .sort(),
       ).toEqual([
+        "tasks.attachments.read",
+        "tasks.attachments.read_image",
         "tasks.claim",
+        "tasks.context.summary.pending",
+        "tasks.context.summary.submit",
         "tasks.coordination.acknowledge",
         "tasks.coordination.acknowledgeThrough",
         "tasks.coordination.broadcast",
@@ -207,12 +213,17 @@ describe("desktop task and Agent lifecycle", () => {
         "tasks.coordination.send",
         "tasks.coordination.thread",
         "tasks.create",
+        "tasks.events.wait",
         "tasks.get",
         "tasks.heartbeat",
         "tasks.inbox",
         "tasks.list",
         "tasks.message.send",
         "tasks.messages.list",
+        "tasks.participants.check_in",
+        "tasks.participants.list",
+        "tasks.participants.manage",
+        "tasks.participants.request",
         "tasks.unassign",
         "tasks.update",
       ]);
@@ -302,7 +313,8 @@ describe("desktop task and Agent lifecycle", () => {
       expect(snapshot.projects).toHaveLength(1);
       expect(snapshot.projects[0]).toMatchObject({
         name: "Agent Hub",
-        activeTaskCount: 1,
+        taskCount: 1,
+        activeTaskCount: 0,
         onlineAgentCount: 1,
       });
 
@@ -324,19 +336,14 @@ describe("desktop task and Agent lifecycle", () => {
       expect(unrelatedToolEnvelope.result?.isError).not.toBe(true);
       const unrelatedContent = unrelatedToolEnvelope.result?.content ?? [];
       expect(unrelatedContent[0]?.text).toEqual(expect.any(String));
-      expect(() =>
-        JSON.parse(unrelatedContent[0]?.text ?? "null"),
-      ).not.toThrow();
-      const deliveredNotice = unrelatedContent
-        .slice(1)
-        .map((item) => item.text ?? "")
-        .join("\n");
+      expect(unrelatedContent.filter((item) => item.type === "text")).toHaveLength(1);
+      const deliveredNotice = unrelatedContent[0]?.text ?? "";
+      const primaryText = JSON.stringify(unrelatedToolEnvelope.result?.structuredContent?.result, null, 2);
+      expect(deliveredNotice.startsWith(primaryText)).toBe(true);
       expect(deliveredNotice).toContain("SOVEREIGN_TASK_INBOX");
       expect(deliveredNotice).toContain("Keep each project in a large block");
       expect(deliveredNotice).toContain(created.id);
-      expect(unrelatedToolEnvelope.result?.structuredContent?.result).toEqual(
-        JSON.parse(unrelatedContent[0]?.text ?? "null"),
-      );
+      expect(deliveredNotice.indexOf("SOVEREIGN_TASK_INBOX")).toBeGreaterThanOrEqual(primaryText.length);
       expect(
         unrelatedToolEnvelope.result?.structuredContent?.operatorInbox,
       ).toMatchObject({

@@ -1,6 +1,6 @@
 [package]
 name = "sovereign-desktop-tauri"
-version = "0.1.7"
+version = "0.1.18"
 license = "Apache-2.0"
 description = "Tauri 2 shell POC for Sovereign Code Runtime"
 edition = "2021"
@@ -15,8 +15,10 @@ tauri-build = { version = "2.6.3", features = [] }
 
 [dependencies]
 base64 = "0.22"
+dirs = "6"
 getrandom = "0.3"
 hex = "0.4"
+png = "=0.18.1"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,7 +28,7 @@ tauri-plugin-clipboard-manager = "2.3.2"
 tauri-plugin-dialog = "2.7.2"
 tauri-plugin-single-instance = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_UI_Shell", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

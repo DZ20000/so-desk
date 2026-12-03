@@ -29,6 +29,7 @@ beforeEach(() => {
     endpoint: `http://127.0.0.1:${42000 + ++sequence}/mcp`,
     manifest: { digest: "fixture-manifest", tools: [] },
     sessionCount: () => 0,
+    assertCutoverReady: () => {},
     stop: vi.fn(async () => {}),
   }) as unknown as GatewayRuntimeHandle);
 });
@@ -86,6 +87,7 @@ describe("authoritative Gateway connection publication", () => {
     await controller.start();
     expect(controller.state().phase).toBe("running");
     expect(startGatewayRuntime).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(startGatewayRuntime).mock.calls.every(([options]) => options.recoverStaleRunsOnStartup === true)).toBe(true);
   });
 
   it("publishes each successful active start and credential rotation without republishing an unchanged start", async () => {
@@ -112,9 +114,14 @@ describe("authoritative Gateway connection publication", () => {
     const { controller } = await fixture({ publish, passive: true });
     expect(controller.state().phase).toBe("running");
     expect(publish).not.toHaveBeenCalled();
+    expect(vi.mocked(startGatewayRuntime).mock.calls.at(-1)![0].recoverStaleRunsOnStartup).toBe(false);
     await controller.promoteCutoverCandidate("checkpoint-1", false);
     expect(publish).toHaveBeenCalledExactlyOnceWith(controller.state().endpoint, "A".repeat(43));
     await controller.promoteCutoverCandidate("checkpoint-1", false);
+    expect(publish).toHaveBeenCalledTimes(1);
+    await controller.stop();
+    await controller.promoteCutoverCandidate("checkpoint-1", false);
+    expect(controller.state().phase).toBe("stopped");
     expect(publish).toHaveBeenCalledTimes(1);
   });
 
@@ -130,6 +137,7 @@ describe("authoritative Gateway connection publication", () => {
         throw new Error("fixture route failed");
       });
     await expect(controller.promoteCutoverCandidate("checkpoint-1", true)).rejects.toThrow("fixture route failed");
+    expect(vi.mocked(startGatewayRuntime).mock.calls.every(([options]) => options.recoverStaleRunsOnStartup === false)).toBe(true);
     expect(publish).not.toHaveBeenCalled();
     await controller.promoteCutoverCandidate("checkpoint-1", false);
     expect(publish).toHaveBeenCalledTimes(1);

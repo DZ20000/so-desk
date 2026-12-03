@@ -18,7 +18,11 @@ pnpm restart
 pnpm restart:portable
 ```
 
-These commands stop running work. Coordinate any in-flight task or remote-session disruption before executing them. They do not provide an automatic task checkpoint, cross-process task resume, or transactional application rollback. The old standalone TypeScript restart journal and transaction prototype were never connected to these commands and have been removed.
+A plain launcher restart stops work in that process. Check in-flight operations before stopping it. The launcher provides no automatic task checkpoint, cross-process resume, or transactional rollback.
+
+For a controlled update, the independent maintenance host answers `capabilities.snapshot` on the connector after it takes ownership. A response with `mode: "maintenance"` and `normalRuntimeAvailable: false` means the computer is updating. Continue other work and check again shortly. `upgrade.status` accepts the transaction ID from the snapshot for more detail. The normal capability manifest signals that SO is available again. A timeout during the route handoff calls for a fresh read-only check. Reconcile any interrupted write before retrying it.
+
+Routine maintenance uses these on-demand reads. Skip unsolicited notices to other chats or Tasks, acknowledgement waits, and recovery messages. The operator still confirms the update itself when required.
 
 The launcher asks the selected shell for intentional shutdown. Any bounded stop fallback is restricted to that instance's identified process tree. A portable candidate is verified against its package manifest before launch; its product version alone does not identify the source commit.
 

@@ -11,8 +11,8 @@ async function ready(count = 2) {
   return { ...value, tasks };
 }
 
-describe("pre-boundary Task history fixture", () => {
-  it("commits seeded rows, sequences and live counters without weakening durability", async () => {
+describe("Task history fixture", () => {
+  it("commits seeded rows and sequences without weakening durability", async () => {
     const { databasePath, registry, tasks } = await ready();
     const reader = new DatabaseSync(databasePath, { readOnly: true });
     try {
@@ -24,7 +24,6 @@ describe("pre-boundary Task history fixture", () => {
       expect(reader.prepare("PRAGMA synchronous").get()).toEqual(before);
       expect(before).toMatchObject({ synchronous: 2 });
       expect(reader.prepare("SELECT COUNT(*) AS count FROM task_messages").get()).toMatchObject({ count: 7 });
-      expect(reader.prepare("SELECT message_count FROM task_message_retention_totals_v1 WHERE key = 'all'").get()).toMatchObject({ message_count: 7 });
       expect(registry.detail(tasks[0]!.id).messages.at(-1)).toMatchObject({ sequence: 3, content: "Task 1 message 2" });
       const next = registry.addAgentMessage(tasks[0]!.id, "Real append", "assistant", "seed-1", "Seed Agent", "chatgpt-web");
       expect(next.messages.at(-1)).toMatchObject({ sequence: 4, content: "Real append" });
@@ -32,15 +31,14 @@ describe("pre-boundary Task history fixture", () => {
     } finally { reader.close(); }
   });
 
-  it.each([0, -1, 0.5, NaN, Infinity, 500])("rejects invalid seed count %s without writing", async (count) => {
+  it.each([0, -1, 0.5, NaN, Infinity, 10_001])("rejects invalid seed count %s without writing", async (count) => {
     const { databasePath, registry, tasks } = await ready(1);
     expect(() => seedAssistantHistory(databasePath, [{ taskId: tasks[0]!.id, taskNumber: 1, count }])).toThrow();
     expect(registry.detail(tasks[0]!.id).messages).toHaveLength(1);
   });
 
-  it("rejects global overflow, duplicate Tasks and reused Tasks", async () => {
+  it("rejects duplicate Tasks and reused Tasks", async () => {
     const { databasePath, registry, tasks } = await ready(5);
-    expect(() => seedAssistantHistory(databasePath, tasks.map((task, index) => ({ taskId: task.id, taskNumber: index + 1, count: 400 })))).toThrow(/below global retention/);
     expect(() => seedAssistantHistory(databasePath, [
       { taskId: tasks[0]!.id, taskNumber: 1, count: 1 },
       { taskId: tasks[0]!.id, taskNumber: 1, count: 1 },
@@ -50,7 +48,7 @@ describe("pre-boundary Task history fixture", () => {
     expect(registry.detail(tasks[0]!.id).messages).toHaveLength(2);
   });
 
-  it("rolls back earlier Task sequences and counters when a later batch fails", async () => {
+  it("rolls back earlier Task rows and sequences when a later batch fails", async () => {
     const { databasePath, registry, tasks } = await ready(2);
     const injector = new DatabaseSync(databasePath);
     try {
@@ -65,8 +63,8 @@ describe("pre-boundary Task history fixture", () => {
         expect(injector.prepare("SELECT next_message_sequence FROM tasks WHERE id = ?").get(task.id))
           .toMatchObject({ next_message_sequence: 2 });
       }
-      expect(injector.prepare("SELECT message_count FROM task_message_retention_totals_v1 WHERE key = 'all'").get())
-        .toMatchObject({ message_count: 2 });
+      expect(injector.prepare("SELECT COUNT(*) AS count FROM task_messages").get())
+        .toMatchObject({ count: 2 });
     } finally { injector.close(); }
   });
 });

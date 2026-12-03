@@ -6,7 +6,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { findInstalledApplications } from "./installed-application.mjs";
 import { describeFile } from "./release-metadata.mjs";
 import {
-  escapePowerShellLiteral,
   launchPortable,
   resolveLatestPortableExecutable,
   runPowerShell,
@@ -91,31 +90,6 @@ export function trackRestartTree(snapshot, known) {
   return [...selected.values()];
 }
 
-export function stopRestartTree(processes) {
-  // Hold each verified process handle through Kill(). Never kill by name, path, or a recycled PID.
-  const output = runPowerShell(String.raw`
-$targets = @(ConvertFrom-Json ${escapePowerShellLiteral(JSON.stringify(processes))})
-$sessionId = (Get-Process -Id $PID).SessionId
-$stopped = @()
-foreach ($target in ($targets | Sort-Object @{Expression = { if ($_.Name -ieq 'node.exe') { 0 } else { 1 } } })) {
-  $process = $null
-  try {
-    $process = [Diagnostics.Process]::GetProcessById([int]$target.ProcessId)
-    $null = $process.Handle
-    if ($target.SessionId -ne $sessionId -or $process.SessionId -ne $sessionId -or
-        $process.StartTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ') -ne $target.StartedAt -or
-        $process.MainModule.FileName -ine $target.ExecutablePath) { continue }
-    $process.Kill()
-    $stopped += $target.ProcessId
-  } catch [ArgumentException] { continue }
-    catch [InvalidOperationException] { continue }
-  finally { if ($null -ne $process) { $process.Dispose() } }
-}
-ConvertTo-Json -InputObject @($stopped) -Compress
-`);
-  return JSON.parse(output);
-}
-
 export async function waitForTreeExit(known, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let snapshot;
@@ -144,7 +118,7 @@ export async function main(argv = process.argv.slice(2)) {
   let tree = trackRestartTree(before, target.shell === null ? [] : [target.shell]);
   if (argv.includes("--dry-run")) {
     console.log(JSON.stringify({ dryRun: true, target, processes: tree, executableSha256: descriptor.sha256,
-      fallback: "stop only the identified process tree in this Windows session" }, null, 2));
+      exitPolicy: "normal owner exit only; a still-running owner prevents restart" }, null, 2));
     return;
   }
 
@@ -157,12 +131,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (gracefulRequest?.requested && !gracefulRequest.exited) {
     throw new Error("The restart control process did not exit; no replacement was launched.");
   }
-  let remaining = await waitForTreeExit(tree, GRACEFUL_WAIT_MS);
-  let forced = [];
-  if (remaining.processes.length > 0) {
-    forced = stopRestartTree(remaining.processes);
-    remaining = await waitForTreeExit(remaining.processes, 8_000);
-  }
+  const remaining = await waitForTreeExit(tree, GRACEFUL_WAIT_MS);
   if (remaining.processes.length > 0 || shellsIn(remaining.snapshot).length > 0) {
     throw new Error("A Sovereign instance or an identified child is still running; no replacement was launched.");
   }
@@ -175,7 +144,7 @@ export async function main(argv = process.argv.slice(2)) {
   const started = sessionProcesses(listRestartProcesses()).find((item) =>
     item.ProcessId === processId && item.ExecutablePath?.toLowerCase() === target.executable.toLowerCase());
   if (!started) throw new Error(`The requested Sovereign executable exited during startup: ${processId}`);
-  console.log(JSON.stringify({ restarted: true, target, gracefulRequest, forced, processId }, null, 2));
+  console.log(JSON.stringify({ restarted: true, target, gracefulRequest, processId }, null, 2));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

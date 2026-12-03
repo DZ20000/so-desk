@@ -1,4 +1,4 @@
-import type { DesktopTaskStatus } from "./tasks.js";
+import type { DesktopTaskAttachmentReference, DesktopTaskStatus } from "./tasks.js";
 
 export const TASK_COORDINATION_MESSAGE_SCHEMA_VERSION =
   "scr.task-coordination-message/v2" as const;
@@ -27,6 +27,9 @@ export const TASK_COORDINATION_KINDS = [
   "release-result",
 ] as const;
 
+export type TaskCoordinationDeliveryMode = "pull" | "piggyback";
+export type TaskCoordinationAddressMode = "task" | "agent";
+
 export type TaskCoordinationKind = (typeof TASK_COORDINATION_KINDS)[number];
 export type TaskCoordinationDeliveryState =
   | "queued"
@@ -49,6 +52,8 @@ export interface TaskCoordinationParticipant {
 }
 
 export interface TaskCoordinationRecipient {
+  /** Older envelopes address the Task and follow same-principal ownership changes. */
+  readonly addressMode?: TaskCoordinationAddressMode;
   readonly taskId: string;
   readonly taskTitle: string;
   readonly taskStatus: DesktopTaskStatus;
@@ -68,9 +73,13 @@ export interface TaskCoordinationMessage {
   readonly recipientSequence: number;
   readonly senderSequence: number;
   readonly kind: TaskCoordinationKind;
+  /** Older v2 envelopes omit this field and are interpreted as pull. */
+  readonly deliveryMode?: TaskCoordinationDeliveryMode;
   readonly sender: TaskCoordinationParticipant;
   readonly recipient: TaskCoordinationRecipient;
   readonly content: string;
+  /** Published workspace references from the source Task; advisory, not a new grant. */
+  readonly attachments?: readonly DesktopTaskAttachmentReference[];
   readonly correlationId: string;
   readonly replyToMessageId: string | null;
   readonly requiresAcknowledgement: boolean;
@@ -93,7 +102,11 @@ export interface TaskCoordinationSourceInput {
 
 export interface SendTaskCoordinationMessageInput extends TaskCoordinationSourceInput {
   readonly targetTaskId: string;
+  /** Compare the current owner atomically and bind delivery to this exact Agent. */
+  readonly expectedRecipientAgentId?: string;
   readonly kind?: TaskCoordinationKind;
+  readonly deliveryMode?: TaskCoordinationDeliveryMode;
+  readonly attachmentIds?: readonly string[];
   readonly content: string;
   readonly requiresAcknowledgement?: boolean;
   readonly expiresAt?: string | null;
@@ -109,6 +122,8 @@ export interface SendTaskCoordinationMessageResult {
 export interface BroadcastTaskCoordinationMessageInput extends TaskCoordinationSourceInput {
   readonly targetTaskIds: readonly string[];
   readonly kind?: TaskCoordinationKind;
+  readonly deliveryMode?: TaskCoordinationDeliveryMode;
+  readonly attachmentIds?: readonly string[];
   readonly content: string;
   readonly requiresAcknowledgement?: boolean;
   readonly expiresAt?: string | null;
@@ -126,6 +141,8 @@ export interface BroadcastTaskCoordinationMessageResult {
 export interface ReplyTaskCoordinationMessageInput extends TaskCoordinationSourceInput {
   readonly replyToMessageId: string;
   readonly kind?: TaskCoordinationKind;
+  readonly deliveryMode?: TaskCoordinationDeliveryMode;
+  readonly attachmentIds?: readonly string[];
   readonly content: string;
   readonly requiresAcknowledgement?: boolean;
   readonly expiresAt?: string | null;
@@ -303,4 +320,20 @@ export interface TaskCoordinationDirectory {
   readonly skippedTaskCount: number;
   readonly nextOffset: number | null;
   readonly tasks: readonly TaskCoordinationDirectoryEntry[];
+}
+
+export const TASK_COORDINATION_PIGGYBACK_SCHEMA_VERSION =
+  "scr.task-coordination-piggyback/v1" as const;
+
+/** Advisory AI mail for one exact authenticated transport and its bound Task. */
+export interface TaskCoordinationPiggybackInbox {
+  readonly schemaVersion: typeof TASK_COORDINATION_PIGGYBACK_SCHEMA_VERSION;
+  readonly advisory: true;
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly generatedAt: string;
+  readonly messages: readonly TaskCoordinationMessage[];
+  /** Remaining live piggyback mail after this page's read receipts. */
+  readonly pendingCount: number;
+  readonly truncated: boolean;
 }

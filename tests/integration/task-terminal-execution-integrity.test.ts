@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -9,13 +9,13 @@ import {
   PolicyEngine,
   createPrincipal,
 } from "../../packages/runtime-core/src/index.js";
-import { WindowsAdapter } from "../../packages/windows-adapter/src/index.js";
+import { WindowsAdapter } from "../../packages/windows-adapter/dist/index.js";
 
-import { normalizeTaskBoundToolInput } from "../../packages/control-plane/src/task-gateway-integration.js";
 import { TaskRegistry } from "../../packages/control-plane/src/task-registry.js";
 import { createTaskTools } from "../../packages/control-plane/src/task-tools.js";
 import {
   ToolCatalog,
+  createBuiltinTools,
   defineTool,
   objectSchema,
 } from "../../packages/toolkit/src/index.js";
@@ -49,76 +49,24 @@ async function createBoundTask() {
 
 describe("task-bound terminal execution integrity", () => {
   it.runIf(process.platform === "win32")(
-    "normalizes project-bound dot to the canonical Task project before execution",
+    "executes dot in the authorized workspace without silently changing it to the Task project",
     async () => {
       const value = await createBoundTask();
       const policy = new PolicyEngine();
       const audit = new MemoryAuditStore();
-      const adapter = new WindowsAdapter({
-        workspaces: [{ id: "desktop-workspace", root: value.workspace }],
-        policy,
-        audit,
-      });
-      const principal = createPrincipal(principalId, CAPABILITIES, [
-        "desktop-workspace",
-      ]);
+      const adapter = new WindowsAdapter({ workspaces: [{ id: "desktop-workspace", root: value.workspace }], policy, audit });
+      const principal = createPrincipal(principalId, CAPABILITIES, ["desktop-workspace"]);
+      const catalog = new ToolCatalog(createBuiltinTools(adapter), policy, "cwd-evidence");
       try {
-        await expect(
-          adapter.runTerminalCommand(
-            principal,
-            "desktop-workspace",
-            "Write-Output should-not-run",
-            ".",
-            30_000,
-          ),
-        ).rejects.toMatchObject({ code: "PATH_REJECTED" });
-
-        const input = normalizeTaskBoundToolInput(
-          value.registry,
-          value.workspace,
-          {
-            principal,
-            sessionId,
-            toolName: "terminal.exec",
-            input: {
-              workspaceId: "desktop-workspace",
-              command: "(Get-Location).Path",
-              cwd: ".",
-              timeoutMs: 30_000,
-            },
-          },
-        );
-        const expectedCwd = relative(value.workspace, value.projectRoot);
-        expect(input.cwd).toBe(expectedCwd);
-
-        const result = await adapter.runTerminalCommand(
-          principal,
-          "desktop-workspace",
-          String(input.command),
-          String(input.cwd),
-          Number(input.timeoutMs),
-        );
-        expect(result).toMatchObject({
-          exitCode: 0,
-          relativeCwd: expectedCwd,
-          receiptId: expect.any(String),
-        });
-        expect(resolve(result.stdout.trim())).toBe(value.projectRoot);
-        expect(audit.list()).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              toolName: "terminal.exec",
-              outcome: "succeeded",
-              relativePath: expectedCwd,
-            }),
-            expect.objectContaining({
-              toolName: "terminal.exec",
-              outcome: "failed",
-              errorCode: "PATH_REJECTED",
-              details: expect.objectContaining({ requestedPath: "." }),
-            }),
-          ]),
-        );
+        const result = await catalog.invoke("terminal.exec", { principal, sessionId }, {
+          workspaceId: "desktop-workspace", command: "(Get-Location).Path", cwd: ".", timeoutMs: 30_000,
+        }) as { stdout: string; relativeCwd: string; receiptId: string };
+        expect(result).toMatchObject({ relativeCwd: "", receiptId: expect.any(String) });
+        expect(resolve(result.stdout.trim())).toBe(value.workspace);
+        expect(resolve(result.stdout.trim())).not.toBe(value.projectRoot);
+        await expect(catalog.invoke("terminal.exec", { principal, sessionId }, {
+          workspaceId: "desktop-workspace", command: "Write-Output must-not-run", cwd: "..", timeoutMs: 30_000,
+        })).rejects.toMatchObject({ code: "PATH_REJECTED" });
       } finally {
         await adapter.shutdown();
         value.registry.close();

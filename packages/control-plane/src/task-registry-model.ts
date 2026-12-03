@@ -1,3 +1,6 @@
+import { taskExecutionFromRow, type TaskExecutionRow } from "./task-executions.js";
+import { messageAttachmentReferences } from "./task-attachment-message.js";
+import { taskLatestReportFromRow, type TaskLatestReportRow } from "./task-latest-report.js";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
@@ -30,9 +33,8 @@ export const MAX_TASKS_PER_PROJECT = 200;
 
 export const MAX_TOTAL_TASKS = 500;
 
+/** A response page bound; retained history has no row-count eviction. */
 export const MAX_MESSAGES = 500;
-
-export const MAX_TOTAL_MESSAGES = 2_000;
 
 export const TASK_MUTATION_MESSAGE_WINDOW = 3;
 
@@ -102,11 +104,12 @@ export interface ProjectRow {
   readonly updated_at: string;
 }
 
-export interface TaskRow {
+export interface TaskRow extends TaskLatestReportRow, TaskExecutionRow {
   readonly id: string;
   readonly project_id: string;
   readonly project_name: string;
   readonly project_root: string;
+  readonly execution_root: string | null;
   readonly title: string;
   readonly category: string;
   readonly status: string;
@@ -128,6 +131,8 @@ export interface TaskRow {
   readonly created_at: string;
   readonly updated_at: string;
   readonly completed_at: string | null;
+  readonly archived_at?: string | null;
+  readonly merged_into_task_id?: string | null;
   readonly message_count: number;
   readonly unread_user_message_count: number;
   readonly coordination_pending_count: number;
@@ -144,6 +149,9 @@ export interface MessageRow {
   readonly agent_id: string | null;
   readonly agent_name: string | null;
   readonly content: string;
+  readonly attachments_json?: string;
+  readonly reply_blocks_json?: string;
+  readonly request_id?: string | null;
   readonly created_at: string;
   readonly acknowledged_at: string | null;
 }
@@ -485,6 +493,8 @@ export function taskFromRow(row: TaskRow): DesktopTaskSummary {
     category,
     status,
     source,
+    archivedAt: row.archived_at ?? null,
+    mergedIntoTaskId: row.merged_into_task_id ?? null,
     summary: row.summary,
     currentStep: row.current_step,
     progress: {
@@ -507,6 +517,8 @@ export function taskFromRow(row: TaskRow): DesktopTaskSummary {
             ),
       lastHeartbeatAt: taskSessionLastSeenIso(row.session_last_seen_at_unix_ms),
     },
+    execution: taskExecutionFromRow(row),
+    latestReport: taskLatestReportFromRow(row),
     lastActivityLabel: row.last_activity_label,
     lastActivityAt: row.last_activity_at,
     unreadUserMessageCount: row.unread_user_message_count,
@@ -530,6 +542,8 @@ export function taskListItem(task: DesktopTaskSummary): DesktopTaskListItem {
     category: task.category,
     status: task.status,
     source: task.source,
+    archivedAt: task.archivedAt ?? null,
+    mergedIntoTaskId: task.mergedIntoTaskId ?? null,
     summaryPreview: compactPreview(task.summary, 240),
     currentStep: compactPreview(task.currentStep, 240),
     progress: {
@@ -547,6 +561,8 @@ export function taskListItem(task: DesktopTaskSummary): DesktopTaskListItem {
       presence: task.agent.presence,
       lastHeartbeatAt: task.agent.lastHeartbeatAt,
     },
+    execution: task.execution ?? null,
+    ...(task.latestReport === undefined ? {} : { latestReport: task.latestReport }),
     lastActivityLabel:
       task.lastActivityLabel === null
         ? null
@@ -564,14 +580,8 @@ export function projectPageSummary(
   allTasks: readonly DesktopTaskSummary[],
   pageTasks: readonly DesktopTaskListItem[],
 ): DesktopTaskProjectSummary {
-  const activeTaskCount = allTasks.filter((task) =>
-    ACTIVE_TASK_STATUSES.has(task.status),
-  ).length;
-  const attentionTaskCount = allTasks.filter(
-    (task) => ATTENTION_TASK_STATUSES.has(task.status) ||
-      (ACTIVE_TASK_STATUSES.has(task.status) &&
-        (task.agent.presence === "stale" || task.agent.presence === "offline")),
-  ).length;
+  const activeTaskCount = allTasks.filter((task) => task.execution?.state === "running").length;
+  const attentionTaskCount = allTasks.filter((task) => ATTENTION_TASK_STATUSES.has(task.status)).length;
   const onlineAgentCount = new Set(allTasks
     .filter((task) => task.agent.presence === "online" && task.agent.id !== null)
     .map((task) => task.agent.id)).size;
@@ -589,10 +599,10 @@ export function projectPageSummary(
 
 export function normalizedSnapshotOffset(value: number | undefined): number {
   if (value === undefined) return 0;
-  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TOTAL_TASKS) {
+  if (!Number.isSafeInteger(value) || value < 0) {
     throw new RuntimeError(
       "INVALID_INPUT",
-      `Task snapshot offset must be an integer from 0 through ${MAX_TOTAL_TASKS}.`,
+      "Task snapshot offset must be a non-negative safe integer.",
       400,
     );
   }
@@ -633,6 +643,7 @@ export function normalizedInboxLimit(
 }
 
 export function messageFromRow(row: MessageRow): DesktopTaskMessage {
+  const attachments = messageAttachmentReferences(row.attachments_json, row.task_id);
   const role: DesktopTaskMessageRole =
     row.role === "user" || row.role === "assistant" || row.role === "system"
       ? row.role
@@ -645,6 +656,9 @@ export function messageFromRow(row: MessageRow): DesktopTaskMessage {
     agentId: row.agent_id,
     agentName: row.agent_name,
     content: row.content,
+    ...(row.reply_blocks_json && row.reply_blocks_json !== "[]" ? { blocks: JSON.parse(row.reply_blocks_json) as import("@sovereign/control-plane-contract").TaskReplyBlock[] } : {}),
+    ...(attachments.length === 0 ? {} : { attachments }),
+    ...(row.request_id ? { requestId: row.request_id } : {}),
     createdAt: row.created_at,
     acknowledgedAt: row.acknowledged_at,
   };

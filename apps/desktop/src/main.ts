@@ -1,5 +1,7 @@
+import { registerTaskContinuationIpc } from "./task-continuation-ipc.js";
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { rendererDocumentResponse } from "./renderer-document.js";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -12,23 +14,23 @@ import {
   Menu,
   net,
   protocol,
-  safeStorage,
   session,
   type IpcMainInvokeEvent,
 } from "electron";
 
 import {
   isDesktopDirectToolName,
-  type ControlPlanePrompt,
-  type ControlPlaneShellPort,
-  type ProtectedSecretRestore,
 } from "@sovereign/control-plane";
 
 import { ApprovalWindowController } from "./approval-window.js";
 import { RuntimeHostClient } from "./runtime-host-client.js";
+import { ElectronControlPlaneShellPort } from "./electron-shell-port.js";
+import { ElectronTaskWindows } from "./electron-task-windows.js";
 import { registerTaskIpc } from "./task-ipc.js";
 import { registerGeminiConnectionIpc } from "./gemini-connection-ipc.js";
 import { registerApprovalCenterIpc } from "./approval-center-ipc.js";
+import { createElectronMainWindow } from "./electron-main-window.js";
+import { registerWindowChromeIpc } from "./electron-window-chrome.js";
 import {
   IPC_CHANNELS,
   type DesktopAuditReceipt,
@@ -48,8 +50,16 @@ import {
   type DesktopRunRecord,
   type DesktopRunSummary,
   type DesktopRuntimeState,
+  type DesktopTaskAttachmentCapabilities,
+  type DesktopTaskAttachmentBatch,
+  type DesktopTaskAttachmentInspection,
+  type DesktopTaskUserMessageWithAttachmentsInput,
   type DesktopTaskDetail,
   type DesktopTaskWorkspaceSnapshot,
+  type DesktopTaskWorkspaceSearch,
+  type DesktopTaskArchiveFilter,
+  type DesktopTaskOrganizationCommand,
+  type DesktopTaskOrganizationResult,
   type TaskCoordinationOperatorInbox,
 } from "./shared.js";
 
@@ -164,9 +174,11 @@ function isTrustedRendererUrl(value: string): boolean {
   return value.startsWith(RENDERER_ORIGIN);
 }
 
+let applicationMainWindow: BrowserWindow | null = null;
 function assertTrustedSender(event: IpcMainInvokeEvent): void {
   const senderFrame = event.senderFrame;
-  if (senderFrame === null || !isTrustedRendererUrl(senderFrame.url)) {
+  if (senderFrame === null || event.sender !== applicationMainWindow?.webContents ||
+      senderFrame !== event.sender.mainFrame || !isTrustedRendererUrl(senderFrame.url)) {
     throw new Error("IPC request rejected because its sender is not the trusted application renderer.");
   }
 }
@@ -374,98 +386,9 @@ async function readWindowsProcessMemory(
   });
 }
 
-class ElectronControlPlaneShellPort implements ControlPlaneShellPort {
-  readonly #parentWindow: () => BrowserWindow | null;
-
-  constructor(parentWindow: () => BrowserWindow | null) {
-    this.#parentWindow = parentWindow;
-  }
-
-  async chooseWorkspace(): Promise<string | null> {
-    const options: Electron.OpenDialogOptions = {
-      title: "Choose an authorized workspace",
-      buttonLabel: "Use this workspace",
-      properties: ["openDirectory", "createDirectory"],
-    };
-    const parent = this.#parentWindow();
-    const result = parent === null
-      ? await dialog.showOpenDialog(options)
-      : await dialog.showOpenDialog(parent, options);
-    return result.canceled ? null : result.filePaths[0] ?? null;
-  }
-
-  async chooseSecureTunnelExecutable(): Promise<string | null> {
-    const options: Electron.OpenDialogOptions = {
-      title: "Choose OpenAI Secure MCP Tunnel connector",
-      buttonLabel: "Use this connector",
-      properties: ["openFile"],
-      filters: [{ name: "tunnel-client.exe", extensions: ["exe"] }],
-    };
-    const parent = this.#parentWindow();
-    const result = parent === null
-      ? await dialog.showOpenDialog(options)
-      : await dialog.showOpenDialog(parent, options);
-    return result.canceled ? null : result.filePaths[0] ?? null;
-  }
-
-  async protectSecret(value: string): Promise<string | null> {
-    try {
-      if (!(await safeStorage.isAsyncEncryptionAvailable())) {
-        return null;
-      }
-      return (await safeStorage.encryptStringAsync(value)).toString("base64");
-    } catch {
-      return null;
-    }
-  }
-
-  async restoreSecret(encoded: string): Promise<ProtectedSecretRestore | null> {
-    try {
-      if (!(await safeStorage.isAsyncEncryptionAvailable())) {
-        return null;
-      }
-      const encrypted = Buffer.from(encoded, "base64");
-      if (encrypted.byteLength === 0) {
-        return null;
-      }
-      const decrypted = await safeStorage.decryptStringAsync(encrypted);
-      const value = decrypted.result.trim();
-      if (value.length < 16 || value.length > 4_096 || /[\r\n\0]/u.test(value)) {
-        return null;
-      }
-      if (!decrypted.shouldReEncrypt) {
-        return { value, encoded };
-      }
-      return {
-        value,
-        encoded: (await safeStorage.encryptStringAsync(value)).toString("base64"),
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  async prompt(request: ControlPlanePrompt): Promise<number> {
-    const options: Electron.MessageBoxOptions = {
-      type: request.type,
-      title: request.title,
-      message: request.message,
-      detail: request.detail,
-      buttons: [...request.buttons],
-      defaultId: request.defaultId,
-      cancelId: request.cancelId,
-      noLink: true,
-    };
-    const parent = this.#parentWindow();
-    const result = parent === null
-      ? await dialog.showMessageBox(options)
-      : await dialog.showMessageBox(parent, options);
-    return result.response;
-  }
-}
-
 class DesktopRuntimeController {
   #window: BrowserWindow | null = null;
+  readonly #taskWindows = new Set<BrowserWindow>();
   readonly #approvalWindow: ApprovalWindowController;
   readonly #runtimeHost: RuntimeHostClient;
 
@@ -505,13 +428,16 @@ class DesktopRuntimeController {
     }
   }
 
+  attachTaskWindow(window: BrowserWindow): void { this.#taskWindows.add(window); }
+  detachTaskWindow(window: BrowserWindow): void { this.#taskWindows.delete(window); }
+
   state(): DesktopRuntimeState {
     return this.#runtimeHost.state();
   }
 
   broadcast(): void {
-    if (this.#window !== null && !this.#window.isDestroyed()) {
-      this.#window.webContents.send(IPC_CHANNELS.stateChanged, this.#runtimeHost.state());
+    for (const window of [this.#window, ...this.#taskWindows]) {
+      if (window !== null && !window.isDestroyed()) window.webContents.send(IPC_CHANNELS.stateChanged, this.#runtimeHost.state());
     }
   }
 
@@ -726,12 +652,22 @@ class DesktopRuntimeController {
   async taskWorkspaceSnapshot(
     offset = 0,
     limit = 64,
+    archiveFilter?: DesktopTaskArchiveFilter,
+    search?: DesktopTaskWorkspaceSearch,
   ): Promise<DesktopTaskWorkspaceSnapshot> {
-    return await this.#runtimeHost.taskWorkspaceSnapshot(offset, limit);
+    return await this.#runtimeHost.taskWorkspaceSnapshot(offset, limit, archiveFilter, search);
   }
 
-  async taskDetail(taskId: string, messageLimit = 200, beforeSequence?: number): Promise<DesktopTaskDetail> {
+  async organizeTasks(input: DesktopTaskOrganizationCommand): Promise<DesktopTaskOrganizationResult> {
+    return await this.#runtimeHost.organizeTasks(input);
+  }
+
+  async taskDetail(taskId: string, messageLimit = 200, beforeSequence?: number | string): Promise<DesktopTaskDetail> {
     return await this.#runtimeHost.taskDetail(taskId, messageLimit, beforeSequence);
+  }
+
+  async openRelatedConversation(taskId: string, url: string): Promise<void> {
+    return await this.#runtimeHost.openRelatedConversation(taskId, url);
   }
 
   async taskCoordinationInbox(
@@ -742,9 +678,29 @@ class DesktopRuntimeController {
     return await this.#runtimeHost.taskCoordinationInbox(taskId, beforeSequence, limit);
   }
 
+  taskContinuation() { return this.#runtimeHost.taskContinuation; }
   async addTaskUserMessage(taskId: string, content: string): Promise<DesktopTaskDetail> {
     return await this.#runtimeHost.addTaskUserMessage(taskId, content);
   }
+  async taskAttachmentCapabilities(): Promise<DesktopTaskAttachmentCapabilities> {
+    return await this.#runtimeHost.taskAttachmentCapabilities();
+  }
+  async chooseTaskAttachments(taskId: string): Promise<DesktopTaskAttachmentBatch> {
+    return await this.#runtimeHost.chooseTaskAttachments(taskId);
+  }
+  async pasteTaskAttachments(taskId: string): Promise<DesktopTaskAttachmentBatch> {
+    return await this.#runtimeHost.pasteTaskAttachments(taskId);
+  }
+  async previewTaskImage(taskId: string, attachmentId: string, offsetBytes = 0, sourceTaskId?: string): Promise<import("@sovereign/control-plane-contract").TaskImagePreview> {
+    return this.#runtimeHost.previewTaskImage(taskId, attachmentId, offsetBytes, sourceTaskId);
+  }
+  async inspectTaskAttachments(taskId: string, attachmentIds: readonly string[], sourceTaskId?: string): Promise<readonly DesktopTaskAttachmentInspection[]> {
+    return await this.#runtimeHost.inspectTaskAttachments(taskId, attachmentIds, sourceTaskId);
+  }
+  async addTaskUserMessageWithAttachments(input: DesktopTaskUserMessageWithAttachmentsInput): Promise<DesktopTaskDetail> {
+    return await this.#runtimeHost.addTaskUserMessageWithAttachments(input);
+  }
+
 
   async invokeTool(
     toolName: DesktopDirectToolName,
@@ -930,6 +886,8 @@ async function registerRendererProtocol(): Promise<void> {
       if (candidate !== rendererRoot && !candidate.startsWith(rendererPrefix)) {
         return new Response("Forbidden", { status: 403 });
       }
+      // Every HTML document gets its own style nonce in both the CSP and the csp-nonce meta.
+      if (candidate.endsWith(".html")) return rendererDocumentResponse(await readFile(candidate, "utf8"));
       return await net.fetch(pathToFileURL(candidate).toString());
     } catch {
       return new Response("Not found", { status: 404 });
@@ -937,9 +895,9 @@ async function registerRendererProtocol(): Promise<void> {
   });
 }
 
-function registerIpc(controller: DesktopRuntimeController): void {
+function registerIpc(controller: DesktopRuntimeController, taskWindows: ElectronTaskWindows): void {
   ipcMain.handle(IPC_CHANNELS.getState, (event) => {
-    assertTrustedSender(event);
+    taskWindows.context(event);
     return controller.state();
   });
   ipcMain.handle(IPC_CHANNELS.chooseWorkspace, async (event) => {
@@ -967,7 +925,7 @@ function registerIpc(controller: DesktopRuntimeController): void {
     return await controller.stop();
   });
   ipcMain.handle(IPC_CHANNELS.refresh, (event) => {
-    assertTrustedSender(event);
+    taskWindows.context(event);
     return controller.state();
   });
   ipcMain.handle(IPC_CHANNELS.getManifest, async (event) => {
@@ -998,28 +956,39 @@ function registerIpc(controller: DesktopRuntimeController): void {
     return controller.setLaunchAtLogin(enabled);
   });
   ipcMain.handle(IPC_CHANNELS.getRuns, async (event, requestedLimit: unknown) => {
-    assertTrustedSender(event);
+    taskWindows.context(event);
     const limit =
       typeof requestedLimit === "number" && Number.isInteger(requestedLimit)
         ? Math.max(1, Math.min(requestedLimit, 500))
         : 100;
-    return await controller.runs(limit);
+    return taskWindows.filterRuns(event, await controller.runs(limit));
   });
   ipcMain.handle(IPC_CHANNELS.getRun, async (event, runId: unknown) => {
-    assertTrustedSender(event);
+    taskWindows.context(event);
     if (typeof runId !== "string" || runId.length === 0 || runId.length > 128) {
       throw new Error("Run id must contain 1 through 128 characters.");
     }
-    return await controller.run(runId);
+    const run = await controller.run(runId);
+    taskWindows.assertRun(event, run);
+    return run;
   });
   ipcMain.handle(IPC_CHANNELS.cancelRun, async (event, runId: unknown) => {
-    assertTrustedSender(event);
+    taskWindows.context(event);
     if (typeof runId !== "string" || runId.length === 0 || runId.length > 128) {
       throw new Error("Run id must contain 1 through 128 characters.");
     }
+    taskWindows.assertRun(event, await controller.run(runId));
     return await controller.cancelRun(runId);
   });
-  registerTaskIpc(controller, assertTrustedSender);
+  registerTaskIpc(controller, event => { taskWindows.context(event); },
+    (event, taskId, action) => taskWindows.withAttachmentSender(event, taskId, action),
+    (event, taskId) => taskWindows.assertTaskSender(event, taskId));
+  registerTaskContinuationIpc(controller, (event, taskId) => taskWindows.assertTaskSender(event, taskId), event => { taskWindows.context(event); });
+  ipcMain.handle(IPC_CHANNELS.openRelatedConversation, async (event, taskId: unknown, url: unknown) => {
+    assertTrustedSender(event);
+    if (typeof taskId !== "string" || typeof url !== "string") throw new Error("Invalid linked conversation.");
+    await controller.openRelatedConversation(taskId, url);
+  });
   registerGeminiConnectionIpc(controller, assertTrustedSender);
   registerApprovalCenterIpc(controller, assertTrustedSender);
   ipcMain.handle(
@@ -1159,7 +1128,7 @@ function registerIpc(controller: DesktopRuntimeController): void {
     return await controller.refreshSecureTunnel();
   });
   ipcMain.handle(IPC_CHANNELS.setUiScale, (event, scale: unknown) => {
-    assertTrustedSender(event);
+    taskWindows.context(event);
     if (scale !== 1 && scale !== 1.1 && scale !== 1.25 && scale !== 1.5) {
       throw new Error("UI scale must be one of 100%, 110%, 125%, or 150%.");
     }
@@ -1185,58 +1154,6 @@ function registerIpc(controller: DesktopRuntimeController): void {
     if (workspaceId !== undefined && typeof workspaceId !== "string") throw new Error("Workspace id must be a string.");
     return await controller.setPermissionProfile(profile, workspaceId);
   });
-}
-
-async function createMainWindow(controller: DesktopRuntimeController): Promise<BrowserWindow> {
-  const window = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 1040,
-    minHeight: 680,
-    show: false,
-    autoHideMenuBar: true,
-    backgroundColor: "#0a0d12",
-    title: "Sovereign Code Runtime",
-    webPreferences: {
-      preload: join(currentDirectory, "..", "preload", "preload.cjs"),
-      zoomFactor: 1.1,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-      allowRunningInsecureContent: false,
-      devTools: !app.isPackaged,
-      backgroundThrottling: RESOURCE_BENCHMARK_CONFIG === null,
-    },
-  });
-
-  controller.attachWindow(window);
-  window.on("closed", () => {
-    controller.detachWindow(window);
-  });
-  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.webContents.on("will-navigate", (event, targetUrl) => {
-    if (!isTrustedRendererUrl(targetUrl)) {
-      event.preventDefault();
-    }
-  });
-  window.webContents.on("will-attach-webview", (event) => {
-    event.preventDefault();
-  });
-  window.once("ready-to-show", () => {
-    if (RESOURCE_BENCHMARK_CONFIG === null) {
-      window.show();
-      if (process.argv.includes("--autostart")) {
-        window.minimize();
-      }
-    }
-  });
-  window.webContents.once("did-finish-load", () => {
-    controller.broadcast();
-  });
-
-  await window.loadURL(`${RENDERER_ORIGIN}index.html`);
-  return window;
 }
 
 const singleInstance = RESOURCE_BENCHMARK_CONFIG !== null || app.requestSingleInstanceLock();
@@ -1282,9 +1199,25 @@ if (!singleInstance) {
     await registerRendererProtocol();
     const initializedController = new DesktopRuntimeController(app.getPath("userData"));
     controller = initializedController;
-    registerIpc(initializedController);
+    const taskWindows = new ElectronTaskWindows({ controller: initializedController, mainWindow: () => mainWindow,
+      preloadPath: join(currentDirectory, "..", "preload", "preload.cjs"), rendererUrl: `${RENDERER_ORIGIN}index.html`, isPackaged: app.isPackaged });
+    taskWindows.register();
+    registerIpc(initializedController, taskWindows);
+    registerWindowChromeIpc(event => taskWindows.window(event), event => { taskWindows.context(event); }, window => window === mainWindow);
     await initializedController.initialize();
-    mainWindow = await createMainWindow(initializedController);
+    mainWindow = await createElectronMainWindow({
+      controller: initializedController,
+      preloadPath: join(currentDirectory, "..", "preload", "preload.cjs"),
+      rendererOrigin: RENDERER_ORIGIN,
+      isTrustedRendererUrl,
+      isPackaged: app.isPackaged,
+      benchmark: RESOURCE_BENCHMARK_CONFIG !== null,
+      autostart: process.argv.includes("--autostart"),
+      onCreated: (window) => {
+        mainWindow = window;
+        applicationMainWindow = window;
+      },
+    });
 
     const benchmarkConfig = RESOURCE_BENCHMARK_CONFIG;
     if (benchmarkConfig !== null) {

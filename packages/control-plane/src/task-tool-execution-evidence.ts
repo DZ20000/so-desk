@@ -2,17 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { RuntimeError } from "@sovereign/runtime-core";
 
-import type { TaskSessionLeaseStore } from "./task-session-leases.js";
 
 export const TASK_TOOL_EXECUTION_EVIDENCE_TABLE =
   "task_tool_execution_evidence_v1";
 
 const TERMINAL_EXEC_TOOL = "terminal.exec";
-
-interface TaskProjectRow {
-  readonly id: string;
-  readonly project_root: string;
-}
 
 interface TaskToolExecutionEvidenceRow {
   readonly activity_id: string;
@@ -45,35 +39,6 @@ function boundedIdentifier(value: unknown, maximum = 160): string | null {
     !/[\u0000-\u001f\u007f]/u.test(normalized)
     ? normalized
     : null;
-}
-
-export function currentTaskProjectRoot(
-  database: DatabaseSync,
-  leases: TaskSessionLeaseStore,
-  principalIdValue: string,
-  sessionIdValue: string,
-  observedAt = new Date().toISOString(),
-): string | null {
-  const principalId = boundedIdentifier(principalIdValue);
-  const sessionId = boundedIdentifier(sessionIdValue);
-  if (principalId === null || sessionId === null) return null;
-  const rows = database
-    .prepare(
-      `
-        SELECT task.id, project.root AS project_root
-        FROM tasks task
-        JOIN task_projects project ON project.id = task.project_id
-        WHERE task.principal_id = ?
-          AND task.source != 'inferred'
-          AND task.status NOT IN ('succeeded', 'failed', 'cancelled')
-        ORDER BY COALESCE(task.last_heartbeat_at, task.updated_at) DESC
-      `,
-    )
-    .all(principalId) as unknown as TaskProjectRow[];
-  const current = rows.filter((row) =>
-    leases.hasLiveCurrentSession(row.id, principalId, sessionId, observedAt),
-  );
-  return current.length === 1 ? current[0]!.project_root : null;
 }
 
 export function recordTaskToolExecutionStart(

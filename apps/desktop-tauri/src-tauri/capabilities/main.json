@@ -5,6 +5,8 @@
   "windows": ["main"],
   "permissions": [
     "allow-ui-ready",
+    "allow-task-window-request",
+    "allow-window-chrome",
     "allow-control-call",
     "allow-renderer-update-status",
     "allow-runtime-candidate-update-status",
@@ -20,6 +22,7 @@
     "allow-host-startup-set",
     "allow-copy-connection-bundle",
     "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:webview:allow-set-webview-zoom"
   ]
 }

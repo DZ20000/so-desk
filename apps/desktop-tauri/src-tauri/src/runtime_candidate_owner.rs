@@ -3,8 +3,17 @@ use crate::{
         is_managed_preflight_failure, validate_committed_cutover_receipt,
         RuntimeCandidateActivationReceipt, RuntimeCandidateUpdateManager,
     },
-    runtime_host_supervisor::{cutover_requires_restart, RuntimeHostSupervisor},
+    runtime_host_supervisor::RuntimeHostSupervisor,
 };
+
+pub(crate) fn restore_verified_tool_definitions(
+    manager: &RuntimeCandidateUpdateManager, supervisor: &RuntimeHostSupervisor,
+) -> Result<(), String> {
+    let transition = manager.acquire_transition()?;
+    manager.restore_tool_definitions(&transition, |verified| {
+        supervisor.update_verified_tool_definitions(verified.release_id(), verified.slot_root().to_path_buf(), verified.runtime_script_sha256()).map(|_| ())
+    })
+}
 
 pub(crate) fn activate_verified_runtime_candidate(
     manager: &RuntimeCandidateUpdateManager,
@@ -16,6 +25,12 @@ pub(crate) fn activate_verified_runtime_candidate(
         return Err("No trusted Runtime candidate signing keys are provisioned.".into());
     }
     let verified = manager.prepare_activation(&transition, release_id)?;
+    if verified.tool_definitions_only() {
+        return manager.select_tool_definitions_and_apply(&transition, &verified, || {
+            supervisor.update_verified_tool_definitions(verified.release_id(), verified.slot_root().to_path_buf(), verified.runtime_script_sha256())?;
+            Ok(manager.tool_definitions_activation_receipt(&verified))
+        });
+    }
     supervisor.cutover_verified_slot(
         verified.release_id().to_string(),
         verified.slot_root().to_path_buf(),
@@ -42,5 +57,5 @@ pub(crate) fn restore_active_runtime_candidate(
 }
 
 pub(crate) fn startup_restore_requires_abort(error: &str) -> bool {
-    is_managed_preflight_failure(error) || cutover_requires_restart(error)
+    is_managed_preflight_failure(error)
 }

@@ -14,7 +14,15 @@ mod runtime_health;
 mod runtime_host;
 mod runtime_host_supervisor;
 mod shell_services;
+mod task_attachments;
+mod task_window_policy;
+mod task_windows;
 mod startup;
+mod smoke_report;
+mod ui_acceptance;
+mod user_profile;
+mod window_chrome;
+mod window_layout;
 
 use std::{
     fs,
@@ -42,7 +50,7 @@ use renderer_update::{
     RendererHandoff, RendererUpdateManager, RendererUpdateStatus, RENDERER_PROTOCOL_SCHEME,
 };
 use runtime_candidate_owner::{
-    activate_verified_runtime_candidate, restore_active_runtime_candidate,
+    activate_verified_runtime_candidate, restore_active_runtime_candidate, restore_verified_tool_definitions,
     startup_restore_requires_abort,
 };
 use runtime_candidate_update::{
@@ -52,7 +60,8 @@ use runtime_candidate_update::{
 use runtime_endpoint_router::{RuntimeEndpointRouter, RuntimeHostEndpoint, RuntimeRollingService};
 use runtime_health::start_runtime_health_monitor;
 use runtime_host::RuntimeHost;
-use runtime_host_supervisor::RuntimeHostSupervisor;
+use runtime_host_supervisor::{cutover_recovery_pending, RuntimeHostSupervisor};
+use smoke_report::start_smoke_report;
 
 const EXIT_MODE_RUNNING: u8 = 0;
 const EXIT_MODE_INTENTIONAL: u8 = 1;
@@ -454,17 +463,6 @@ fn ui_ready(
     Ok(())
 }
 
-#[tauri::command]
-async fn control_call(
-    runtime_router: State<'_, RuntimeEndpointRouter<RuntimeHostEndpoint>>,
-    method: String,
-    params: Value,
-) -> Result<Value, String> {
-    let supervisor = runtime_router.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || supervisor.call(&method, params))
-        .await
-        .map_err(|error| format!("Runtime Host task failed: {error}"))?
-}
 
 fn renderer_preflight_control_allowed(method: &str, params: &Value) -> bool {
     match method {
@@ -569,11 +567,8 @@ async fn install_runtime_candidate_update(
 
 #[tauri::command]
 async fn activate_runtime_candidate_update(
-    app: AppHandle,
     runtime_updates: State<'_, RuntimeCandidateUpdateManager>,
     runtime_supervisor: State<'_, RuntimeHostSupervisor>,
-    guardian: State<'_, HostGuardian>,
-    lifecycle: State<'_, ApplicationLifecycle>,
     release_id: String,
 ) -> Result<RuntimeCandidateActivationReceipt, String> {
     let manager = runtime_updates.inner().clone();
@@ -585,29 +580,7 @@ async fn activate_runtime_candidate_update(
     .await
     .map_err(|_| "Runtime candidate activation task failed.".to_string())?;
 
-    match result {
-        Ok(receipt) => Ok(receipt),
-        Err(error) => {
-            let requires_restart = runtime_host_supervisor::cutover_requires_restart(&error);
-            let public_error = runtime_candidate_public_error(&manager, error);
-            if requires_restart {
-                if guardian.is_enabled() {
-                    match guardian.prepare_restart("runtime-candidate-authority-unresolved") {
-                        Ok(()) if lifecycle.begin_guardian_restart() => {
-                            app.exit(GUARDIAN_RESTART_EXIT_CODE);
-                        }
-                        Ok(()) => {
-                            let _ = guardian.cancel_restart();
-                        }
-                        Err(_) => {}
-                    }
-                } else if lifecycle.begin_guardian_restart() {
-                    app.exit(1);
-                }
-            }
-            Err(public_error)
-        }
-    }
+    result.map_err(|error| runtime_candidate_public_error(&manager, error))
 }
 
 #[tauri::command]
@@ -704,18 +677,26 @@ fn attach_host_diagnostics(
 
 #[tauri::command]
 fn host_startup_state(
+    profile: State<'_, user_profile::UserProfile>,
     guardian: State<'_, HostGuardian>,
     availability: State<'_, HostAvailability>,
 ) -> Result<Value, String> {
+    if ui_acceptance::active() || profile.custom {
+        return Err("Windows autostart is unavailable for an isolated user profile.".into());
+    }
     attach_host_diagnostics(startup::state()?, guardian.inner(), availability.inner())
 }
 
 #[tauri::command]
 fn host_startup_set(
+    profile: State<'_, user_profile::UserProfile>,
     enabled: bool,
     guardian: State<'_, HostGuardian>,
     availability: State<'_, HostAvailability>,
 ) -> Result<Value, String> {
+    if ui_acceptance::active() || profile.custom {
+        return Err("Windows autostart is unavailable for an isolated user profile.".into());
+    }
     attach_host_diagnostics(
         startup::set(enabled)?,
         guardian.inner(),
@@ -758,161 +739,21 @@ async fn approval_resolve(
         .approval_resolve(&request_id, &decision)
 }
 
-fn start_smoke_report(
-    app: AppHandle,
-    runtime: RuntimeHost,
-    readiness: UiReadiness,
-    availability: HostAvailability,
-    guardian: HostGuardian,
-    path: PathBuf,
-    update_preflight: Result<Option<UpdatePreflightMetadata>, String>,
-) {
-    thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let mut state_result = runtime.call("state.get", json!({}));
-        while state_result
-            .as_ref()
-            .ok()
-            .and_then(|state| state.get("phase"))
-            .and_then(Value::as_str)
-            .is_some_and(|phase| phase == "starting")
-            && std::time::Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(150));
-            state_result = runtime.call("state.get", json!({}));
-        }
-        if state_result
-            .as_ref()
-            .ok()
-            .and_then(|state| state.get("phase"))
-            .and_then(Value::as_str)
-            == Some("stopped")
-        {
-            state_result = runtime.call("runtime.start", json!({}));
-        }
-
-        let mut ui_payload = readiness.snapshot();
-        while ui_payload.is_none() && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-            ui_payload = readiness.snapshot();
-        }
-        let ui_ready = ui_payload.as_ref().is_some_and(|payload| {
-            let href = payload
-                .get("href")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let title = payload
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let ready_state = payload
-                .get("readyState")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let app_child_count = payload
-                .get("appChildCount")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            let local_asset = href.starts_with("http://tauri.localhost/")
-                || href.starts_with("https://tauri.localhost/")
-                || href.starts_with("tauri://localhost/");
-            local_asset
-                && title == "Sovereign Code Runtime"
-                && matches!(ready_state, "interactive" | "complete")
-                && app_child_count > 0
-        });
-
-        let manifest_result = runtime.call("manifest.get", json!({}));
-        let task_snapshot_result = runtime.call(
-            "tasks.snapshot",
-            json!({
-                "offset": 0,
-                "limit": 1
-            }),
-        );
-        let resource_result = shell_services::resource_snapshot(&runtime, guardian.process_id());
-        let availability_state = availability.state();
-        let availability_ready = availability_state.get("available").and_then(Value::as_bool)
-            == Some(true)
-            && availability_state
-                .get("sampledAt")
-                .is_some_and(|value| !value.is_null());
-        let (update_preflight_evidence, update_preflight_error) = match update_preflight {
-            Ok(Some(metadata)) => match std::env::current_exe() {
-                Ok(executable_path) => (
-                    Some(json!({
-                        "schemaVersion": UPDATE_PREFLIGHT_SCHEMA_VERSION,
-                        "releaseId": metadata.release_id,
-                        "releaseSequence": metadata.release_sequence,
-                        "manifestSha256": metadata.manifest_sha256,
-                        "executablePath": executable_path.to_string_lossy(),
-                        "runtimeHostProtocolVersion": runtime_host::protocol_version()
-                    })),
-                    None,
-                ),
-                Err(error) => (
-                    None,
-                    Some(format!(
-                        "Candidate preflight executable identity is unavailable: {error}"
-                    )),
-                ),
-            },
-            Ok(None) => (None, None),
-            Err(error) => (None, Some(error)),
-        };
-        let ok = update_preflight_error.is_none()
-            && state_result
-                .as_ref()
-                .ok()
-                .and_then(|state| state.get("phase"))
-                .and_then(Value::as_str)
-                == Some("running")
-            && manifest_result
-                .as_ref()
-                .ok()
-                .is_some_and(|manifest| !manifest.is_null())
-            && task_snapshot_result
-                .as_ref()
-                .ok()
-                .and_then(|snapshot| snapshot.get("schemaVersion"))
-                .and_then(Value::as_str)
-                == Some("scr.task-workspace/v1")
-            && resource_result.is_ok()
-            && availability_ready
-            && ui_ready;
-        let report = json!({
-            "schemaVersion": "scr.tauri-smoke/v1",
-            "ok": ok,
-            "uiReady": ui_ready,
-            "ui": ui_payload,
-            "state": state_result.as_ref().ok(),
-            "stateError": state_result.as_ref().err(),
-            "manifest": manifest_result.as_ref().ok(),
-            "manifestError": manifest_result.as_ref().err(),
-            "tasks": task_snapshot_result.as_ref().ok(),
-            "tasksError": task_snapshot_result.as_ref().err(),
-            "resources": resource_result.as_ref().ok(),
-            "resourceError": resource_result.as_ref().err(),
-            "availability": availability_state,
-            "updatePreflight": update_preflight_evidence,
-            "updatePreflightError": update_preflight_error
-        });
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let write_result = serde_json::to_vec_pretty(&report)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|error| error.to_string()));
-        if write_result.is_err() {
-            app.exit(2);
-        } else {
-            app.exit(if ok { 0 } else { 1 });
-        }
-    });
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let ui_acceptance = match ui_acceptance::UiAcceptance::from_environment() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("UI acceptance isolation rejected: {error}");
+            std::process::exit(2);
+        }
+    };
+    let mut context = tauri::generate_context!();
+    let user_profile = user_profile::UserProfile::from_environment(&context.config().identifier).unwrap_or_else(|error| {
+        eprintln!("User profile rejected: {error}");
+        std::process::exit(2);
+    });
+    user_profile.configure(context.config_mut(), ui_acceptance.is_some());
     let startup_arguments = std::env::args().collect::<Vec<_>>();
     let exit_for_restart_on_startup = exit_for_restart_requested(&startup_arguments);
     let guardian_integration_directory =
@@ -924,7 +765,8 @@ pub fn run() {
         .ok()
         .and_then(|metadata| metadata.as_ref())
         .is_some();
-    let isolated_test_process = std::env::var_os("SCR_SMOKE_REPORT_PATH").is_some()
+    let isolated_test_process = ui_acceptance.is_some()
+        || std::env::var_os("SCR_SMOKE_REPORT_PATH").is_some()
         || std::env::var_os("SCR_APPROVAL_SMOKE_REPORT_PATH").is_some()
         || std::env::var_os("SCR_RESOURCE_BENCHMARK_SCENARIO").is_some()
         || guardian_integration_directory.is_some()
@@ -934,6 +776,7 @@ pub fn run() {
         || (!isolated_test_process && !cfg!(debug_assertions));
     let guardian_integration_directory_for_setup = guardian_integration_directory.clone();
     let update_preflight_for_setup = update_preflight.clone();
+    let ui_acceptance_for_setup = ui_acceptance.clone();
     let renderer_protocol_manager: Arc<Mutex<Option<RendererUpdateManager>>> =
         Arc::new(Mutex::new(None));
     let renderer_protocol_for_handler = renderer_protocol_manager.clone();
@@ -976,8 +819,17 @@ pub fn run() {
         builder.plugin(tauri_plugin_single_instance::init(
             |app, arguments, _working_directory| {
                 if exit_for_restart_requested(&arguments) {
-                    app.state::<ApplicationLifecycle>().begin_intentional_exit();
-                    app.exit(0);
+                    let app = app.clone();
+                    thread::spawn(move || {
+                        let router = app.state::<RuntimeEndpointRouter<RuntimeHostEndpoint>>();
+                        match router.inner().retire_for_restart() {
+                            Ok(()) => {
+                                app.state::<ApplicationLifecycle>().begin_intentional_exit();
+                                app.exit(0);
+                            }
+                            Err(error) => eprintln!("Runtime restart was refused; the current owner is retained: {error}"),
+                        }
+                    });
                     return;
                 }
                 if arguments
@@ -991,7 +843,9 @@ pub fn run() {
         ))
     };
     let app = builder
+        .manage(user_profile)
         .manage(UiReadiness::default())
+        .manage(task_windows::TaskWindows::default())
         .manage(ApplicationLifecycle::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1007,6 +861,9 @@ pub fn run() {
             if !isolated_test_process && guard_standard_user_launch(app) {
                 return Ok(());
             }
+            if let Some(window) = app.get_webview_window("main") {
+                window_chrome::configure_main_chrome(&window);
+            }
             let background_launch = startup::is_background_launch()
                 || guardian_integration_directory_for_setup.is_some();
             if background_launch {
@@ -1014,7 +871,8 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
-            let smoke_path = std::env::var_os("SCR_SMOKE_REPORT_PATH").map(PathBuf::from);
+            let smoke_path = ui_acceptance_for_setup.as_ref().map(|config| config.report_path())
+                .or_else(|| std::env::var_os("SCR_SMOKE_REPORT_PATH").map(PathBuf::from));
             let renderer_updates = if isolated_test_process {
                 RendererUpdateManager::isolated(app.handle())
             } else {
@@ -1072,18 +930,32 @@ pub fn run() {
             let runtime_updates = RuntimeCandidateUpdateManager::new(app.handle())
                 .map_err(std::io::Error::other)?;
             runtime_supervisor.set_rolling_enabled(runtime_updates.is_enabled());
-            if let Err(error) =
+            let startup_recovery_pending = match
                 restore_active_runtime_candidate(&runtime_updates, &runtime_supervisor)
             {
-                if startup_restore_requires_abort(&error) {
-                    return Err(std::io::Error::other(error).into());
+                Ok(()) => false,
+                Err(error) if cutover_recovery_pending(&error) || runtime_supervisor.recovery_pending() => {
+                    // Keep every possibly authoritative owner. Exiting setup would
+                    // drop their handles and turn an update error into a forced stop.
+                    availability.note_runtime_failure(&error);
+                    eprintln!("Runtime candidate startup recovery remains pending; owners were retained: {error}");
+                    true
                 }
-                let recovery_code = runtime_updates
-                    .recover_to_built_in(error)
-                    .map_err(std::io::Error::other)?;
-                eprintln!(
-                    "Runtime candidate startup restore failed; continuing with the built-in Runtime Host ({recovery_code})."
-                );
+                Err(error) => {
+                    if startup_restore_requires_abort(&error) {
+                        return Err(std::io::Error::other(error).into());
+                    }
+                    let recovery_code = runtime_updates
+                        .recover_to_built_in(error)
+                        .map_err(std::io::Error::other)?;
+                    eprintln!(
+                        "Runtime candidate startup restore failed; continuing with the built-in Runtime Host ({recovery_code})."
+                    );
+                    false
+                }
+            };
+            if !startup_recovery_pending {
+                restore_verified_tool_definitions(&runtime_updates, &runtime_supervisor).map_err(std::io::Error::other)?;
             }
             let runtime_endpoint = RuntimeHostEndpoint::new(runtime_supervisor.clone());
             let runtime_router = RuntimeEndpointRouter::new(runtime_endpoint);
@@ -1103,6 +975,7 @@ pub fn run() {
                     guardian.clone(),
                     path,
                     update_preflight_for_setup.clone(),
+                    ui_acceptance_for_setup.clone(),
                 );
             }
             app.manage(runtime_supervisor.clone());
@@ -1123,6 +996,9 @@ pub fn run() {
                 guardian.clone(),
                 availability.clone(),
             );
+            if let Some(config) = ui_acceptance_for_setup.as_ref() {
+                config.start_lifetime(app.handle().clone());
+            }
             if let Some(directory) = guardian_integration_directory_for_setup.clone() {
                 start_guardian_integration_report(
                     app.handle().clone(),
@@ -1159,7 +1035,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ui_ready,
-            control_call,
+            task_windows::control_call,
+            task_windows::task_window_request,
+            task_windows::task_window_control_call,
+            task_windows::task_window_chrome,
+            task_windows::task_window_set_ui_scale,
             renderer_preflight_control_call,
             renderer_update_status,
             runtime_rolling_status,
@@ -1177,9 +1057,10 @@ pub fn run() {
             copy_connection_bundle,
             approval_current,
             approval::approval_dismiss,
+            window_chrome::window_chrome,
             approval_resolve
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Sovereign Tauri shell");
 
     app.run(move |app_handle, event| {
@@ -1229,6 +1110,7 @@ mod tests {
         ));
         assert!(renderer_preflight_control_allowed("approvals.list", &params));
         for method in [
+            "model.list", "model.text",
             "approvals.open",
             "gemini.connection.configure",
             "gemini.connection.start",

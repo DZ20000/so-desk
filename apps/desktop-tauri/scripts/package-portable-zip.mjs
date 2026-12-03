@@ -9,12 +9,16 @@ import { promisify } from "node:util";
 
 import { readGitSource, readProductMetadata, sha256File, verifyPortablePackage } from "./release-metadata.mjs";
 import { scanZip } from "../../../scripts/public-source-check.mjs";
+import { MAINTENANCE_RESOURCES, maintenanceResourcesDeclared, maintenanceResourceDescriptors } from "./maintenance-resources.mjs";
 
 const run = promisify(execFile);
-export const PORTABLE_COMPONENTS = Object.freeze([
+export const LEGACY_PORTABLE_COMPONENTS = Object.freeze([
   "SovereignCodeRuntime.exe", "node/node.exe", "host-guardian.mjs", "shell-watchdog.mjs",
   "runtime-host.cjs", "runtime-manifest.json", "renderer-trusted-keys.json",
   "native/bin/SovereignNativeAgent.exe",
+]);
+export const PORTABLE_COMPONENTS = Object.freeze([
+  ...LEGACY_PORTABLE_COMPONENTS, ...MAINTENANCE_RESOURCES.map((resource) => resource.path),
 ]);
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(projectRoot, "../..");
@@ -63,11 +67,13 @@ export function validateReleaseManifest(manifest, commit, version) {
     assertReleasePath(component.path);
     return component.path;
   });
-  if (paths.sort().join("\0") !== [...PORTABLE_COMPONENTS].sort().join("\0")) {
+  const maintenanceEnabled = maintenanceResourcesDeclared(manifest.runtime, manifest.components);
+  const allowedComponents = maintenanceEnabled ? PORTABLE_COMPONENTS : LEGACY_PORTABLE_COMPONENTS;
+  if (paths.sort().join("\0") !== [...allowedComponents].sort().join("\0")) {
     throw new Error("Portable components do not match the public release allowlist.");
   }
   exactKeys(manifest.runtime, ["schemaVersion", "generatedAt", "node", "runtimeHost", "hostGuardian",
-    "shellWatchdog", "nativeAgent", "tunnelClientBundled"], "runtime metadata");
+    "shellWatchdog", "nativeAgent", "tunnelClientBundled", ...(maintenanceEnabled ? ["maintenance"] : [])], "runtime metadata");
   const runtimePaths = {
     node: ["executable", "node/node.exe", ["version", "executable", "sha256"]],
     runtimeHost: ["path", "runtime-host.cjs", ["path", "sha256"]],
@@ -83,6 +89,16 @@ export function validateReleaseManifest(manifest, commit, version) {
     if (manifest.runtime[key][field] !== path
       || manifest.runtime[key].sha256 !== manifest.components.find((entry) => entry.path === path).sha256) {
       throw new Error("Runtime component metadata mismatch: " + key);
+    }
+  }
+  if (maintenanceEnabled) {
+    exactKeys(manifest.runtime.maintenance, MAINTENANCE_RESOURCES.map((resource) => resource.key), "maintenance metadata");
+    for (const descriptor of maintenanceResourceDescriptors(manifest.runtime)) {
+      exactKeys(manifest.runtime.maintenance[descriptor.key], ["path", "sha256",
+        ...(descriptor.key === "worker" && Object.hasOwn(manifest.runtime.maintenance.worker, "retirementProtocol") ? ["retirementProtocol"] : [])], "maintenance " + descriptor.key);
+      if (descriptor.sha256 !== manifest.components.find((entry) => entry.path === descriptor.path)?.sha256) {
+        throw new Error("Maintenance component metadata mismatch: " + descriptor.key);
+      }
     }
   }
   assertRelativeMetadata(manifest);
@@ -222,7 +238,7 @@ export async function packagePortableZip() {
     throw new Error("Package Node runtime must match the build toolchain supplying its license.");
   }
   const files = [];
-  for (const path of [...PORTABLE_COMPONENTS, "portable-package.json"]) {
+  for (const path of [...manifest.components.map((component) => component.path), "portable-package.json"]) {
     files.push({ path, source: await containedFile(portableRoot, path) });
   }
   const tracked = (await run("git", ["ls-files", "-z", "--", "licenses"], { cwd: workspaceRoot, encoding: "utf8" })).stdout.split("\0").filter(Boolean);

@@ -19,7 +19,7 @@ export default defineConfig(async () => {
     sourcemap: true,
     minify: false,
     lib: {
-      entry: resolve(projectRoot, "src", "main.ts"),
+      entry: resolve(projectRoot, "src", "bundle-entry.ts"),
       formats: ["cjs"],
       fileName: () => "runtime-host",
     },
@@ -27,6 +27,7 @@ export default defineConfig(async () => {
       external,
       output: {
         entryFileNames: "runtime-host.cjs",
+        banner: "// scr.runtime-tool-definitions/v1",
       },
     },
   },

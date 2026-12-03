@@ -10,7 +10,7 @@ describe("installer build coordinator", () => {
       resolve(process.cwd(), "apps", "desktop-tauri", "package.json"),
       "utf8",
     ));
-    expect(packageJson.scripts.make).toBe("node scripts/build-installer.mjs");
+    expect(packageJson.scripts.make).toBe("pnpm package:installer");
     expect(packageJson.scripts["package:installer"]).toBe("node scripts/build-installer.mjs");
     expect(packageJson.scripts["package:installer:dry-run"])
       .toBe("node scripts/build-installer.mjs --dry-run");

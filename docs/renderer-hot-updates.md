@@ -45,16 +45,16 @@ and writes the explicit disabled registry:
 
 `build.rs` creates the same disabled fallback only when the generated resource is absent, so direct `cargo check` remains deterministic. It never invents or downloads a key.
 
-A renderer-enabled production shell must set `SCR_RENDERER_TRUSTED_KEYS_PATH` to a bounded regular JSON file containing canonical Ed25519 SPKI public keys and run one of the release-enforcing commands:
+A renderer-enabled production shell must set `SCR_RENDERER_TRUSTED_KEYS_PATH` to a bounded regular JSON file containing canonical Ed25519 SPKI public keys before the normal installer build:
 
 ```powershell
-pnpm --filter @sovereign/desktop-tauri prepare:renderer-trust:release
-pnpm --filter @sovereign/desktop-tauri tauri:build:renderer-enabled
-pnpm --filter @sovereign/desktop-tauri package:portable:renderer-enabled
-pnpm --filter @sovereign/desktop-tauri package:installer:renderer-enabled
+$env:SCR_RENDERER_TRUSTED_KEYS_PATH = 'C:\release-public\renderer-trusted-keys.json'
+pnpm --filter @sovereign/desktop-tauri package:installer
 ```
 
-The release preparation fails when the source is missing, empty, malformed, contains a private key, or contains zero trusted keys. The generated resource is then bundled **inside the signed shell**. The private signing key must never be present on a target machine, in application resources, in user data, in an authorized workspace, or in an MCP-visible environment.
+The normal Tauri `beforeBuildCommand` runs `prepare:runtime`, which regenerates the public registry after rebuilding the runtime resources. An explicit source must contain at least one trusted key; preparation fails when that file is missing, empty, malformed, contains a private key, or contains zero trusted keys. Without the environment variable, ordinary builds retain the disabled registry. `prepare:renderer-trust:release` remains available for standalone validation/staging, but it must not substitute for preparing trust after runtime-resource regeneration. The generated resource is bundled **inside the signed shell**. The private signing key must never be present on a target machine, in application resources, in user data, in an authorized workspace, or in an MCP-visible environment.
+
+Public Portable ZIP releases intentionally require the unconfigured registry (`keys: []`). Leave `SCR_RENDERER_TRUSTED_KEYS_PATH` unset for that release; `package:portable-zip` rejects a configured registry.
 
 Each trusted key is bounded by:
 

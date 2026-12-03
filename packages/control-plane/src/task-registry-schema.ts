@@ -38,6 +38,9 @@ export function initializeTaskRegistrySchema(database: DatabaseSync): void {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT,
+        archived_at TEXT,
+        execution_root TEXT,
+        merged_into_task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
         UNIQUE(project_id, idempotency_key)
       );
       CREATE TABLE IF NOT EXISTS task_messages (
@@ -48,6 +51,8 @@ export function initializeTaskRegistrySchema(database: DatabaseSync): void {
         agent_id TEXT,
         agent_name TEXT,
         content TEXT NOT NULL,
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        request_id TEXT,
         created_at TEXT NOT NULL,
         acknowledged_at TEXT,
         UNIQUE(task_id, sequence)
@@ -68,10 +73,33 @@ export function initializeTaskRegistrySchema(database: DatabaseSync): void {
         ON tasks(principal_id, status, last_heartbeat_at DESC);
       CREATE INDEX IF NOT EXISTS idx_task_messages_task_sequence
         ON task_messages(task_id, sequence ASC);
+      CREATE INDEX IF NOT EXISTS idx_task_messages_latest_assistant
+        ON task_messages(task_id, sequence DESC) WHERE role = 'assistant';
     `);
+  const messageColumns = database.prepare("PRAGMA table_info(task_messages)").all() as unknown as { readonly name: string }[];
+  if (!messageColumns.some(column => column.name === "attachments_json")) {
+    database.exec("ALTER TABLE task_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!messageColumns.some(column => column.name === "reply_blocks_json")) {
+    database.exec("ALTER TABLE task_messages ADD COLUMN reply_blocks_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!messageColumns.some(column => column.name === "request_id")) {
+    database.exec("ALTER TABLE task_messages ADD COLUMN request_id TEXT;");
+  }
+  database.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_task_message_request ON task_messages(task_id, request_id) WHERE request_id IS NOT NULL;");
   const taskColumns = database
     .prepare("PRAGMA table_info(tasks)")
     .all() as unknown as { readonly name: string }[];
+  if (!taskColumns.some(column => column.name === "archived_at")) {
+    database.exec("ALTER TABLE tasks ADD COLUMN archived_at TEXT;");
+  }
+  if (!taskColumns.some(column => column.name === "merged_into_task_id")) {
+    database.exec("ALTER TABLE tasks ADD COLUMN merged_into_task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT;");
+  }
+  if (!taskColumns.some(column => column.name === "execution_root")) {
+    database.exec("ALTER TABLE tasks ADD COLUMN execution_root TEXT;");
+  }
+  database.exec("CREATE INDEX IF NOT EXISTS idx_tasks_organization ON tasks(project_id, archived_at, updated_at DESC);");
   if (!taskColumns.some((column) => column.name === "next_message_sequence")) {
     database.exec(
       "ALTER TABLE tasks ADD COLUMN next_message_sequence INTEGER NOT NULL DEFAULT 1;",

@@ -194,7 +194,7 @@ describe("Task/session transaction boundaries", () => {
     expect(activity.source).toBe("inferred");
     expect(registry.requiredTask(task.id)).toMatchObject({
       status: "running",
-      lastActivityAt: null,
+      lastActivityAt: task.lastActivityAt,
       agent: { id: "owner", presence: "offline" },
     });
   });

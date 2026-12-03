@@ -47,9 +47,10 @@ function waitWithTimeout<T>(
   ]);
 }
 
-async function postMcp(body: unknown, sessionId?: string): Promise<Response> {
+async function postMcp(body: unknown, sessionId?: string, signal?: AbortSignal): Promise<Response> {
   return await fetch(`${baseUrl}/mcp`, {
     method: "POST",
+    ...(signal === undefined ? {} : { signal }),
     headers: {
       host: "127.0.0.1",
       origin: "http://127.0.0.1",
@@ -316,6 +317,34 @@ describe("Gateway runtime cutover traffic gate", () => {
       sessionId,
     );
     expect(acceptedAgain.status).toBe(200);
+  });
+
+  it("does not report an idle owner when the HTTP client disconnects before its tool settles", async () => {
+    const sessionId = await initializeSession();
+    const responseClosed = new Promise<void>(resolve => {
+      server.once("request", (_request, response) => response.once("close", resolve));
+    });
+    const abort = new AbortController();
+    const lostReply = postMcp({
+      jsonrpc: "2.0", id: 20, method: "tools/call",
+      params: { name: "system.cutover_test_wait", arguments: {} },
+    }, sessionId, abort.signal).then(
+      () => { throw new Error("The client should disconnect before receiving a result."); },
+      error => error as Error,
+    );
+    await waitWithTimeout(deferredToolStarted);
+    abort.abort();
+    expect((await lostReply).name).toBe("AbortError");
+    await waitWithTimeout(responseClosed);
+    expect(gateway.activeRequestCount()).toBe(1);
+    const quiesced = gateway.quiesce();
+    await expect(gateway.waitForIdle(quiesced.generation, 20)).resolves.toMatchObject({
+      drained: false, timedOut: true, activeRequestCount: 1,
+    });
+    releaseDeferredTool?.();
+    await expect(gateway.waitForIdle(quiesced.generation, 1_000)).resolves.toMatchObject({
+      drained: true, timedOut: false, activeRequestCount: 0,
+    });
   });
 
   it("does not let an existing long-lived GET/SSE subscription block a safe drain", async () => {

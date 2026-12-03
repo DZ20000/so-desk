@@ -192,17 +192,20 @@ function normalizedQuery(value: string | undefined): string {
 
 function facadeExecutable(definition: RuntimeToolDefinition): boolean {
   const spec = definition.spec;
+  const boundedList = spec.name === "tasks.list" || spec.name === "conversations.list";
   return (
     spec.permissionLevel === "observe" &&
     spec.destructive === false &&
-    FACADE_EXECUTABLE_CATEGORIES.has(spec.category) &&
-    !FACADE_EXCLUDED_NAMES.has(spec.name) &&
-    !spec.name.startsWith("tasks.") &&
-    !spec.name.startsWith("browser.") &&
-    !spec.name.startsWith("computer.") &&
-    !spec.name.startsWith("terminal.") &&
-    !spec.name.startsWith("python.") &&
-    !spec.name.startsWith("workflow.")
+    (boundedList
+      ? spec.sideEffect === "read" && spec.approvalMode === "none"
+      : FACADE_EXECUTABLE_CATEGORIES.has(spec.category) &&
+        !FACADE_EXCLUDED_NAMES.has(spec.name) &&
+        !spec.name.startsWith("tasks.") &&
+        !spec.name.startsWith("browser.") &&
+        !spec.name.startsWith("computer.") &&
+        !spec.name.startsWith("terminal.") &&
+        !spec.name.startsWith("python.") &&
+        !spec.name.startsWith("workflow."))
   );
 }
 
@@ -638,7 +641,7 @@ export function createCapabilityDirectoryTools(
             maximum: 100,
             default: 25,
           },
-        }),
+        }, []),
       },
       {
         query: z.string().max(500).optional(),

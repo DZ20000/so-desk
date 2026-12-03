@@ -665,6 +665,7 @@ export async function verifyRuntimeHostReleaseIndex({
 
 function validateRuntimeManifest(raw) {
   const manifest = plainObject(raw, "Runtime candidate manifest");
+  const scoped = Object.hasOwn(manifest, "activationScope");
   exactKeys(
     manifest,
     [
@@ -675,11 +676,15 @@ function validateRuntimeManifest(raw) {
       "minimumShellVersion",
       "runtimeProtocolVersion",
       "component",
+      ...(scoped ? ["activationScope"] : []),
     ],
     "Runtime candidate manifest",
   );
   if (manifest.schemaVersion !== RUNTIME_MANIFEST_SCHEMA_VERSION) {
     fail("Runtime candidate manifest schema is unsupported.");
+  }
+  if (scoped && manifest.activationScope !== "tool-definitions") {
+    fail("Runtime candidate activation scope must be tool-definitions when supplied.");
   }
   const component = plainObject(
     manifest.component,
@@ -695,6 +700,7 @@ function validateRuntimeManifest(raw) {
   }
   return Object.freeze({
     schemaVersion: RUNTIME_MANIFEST_SCHEMA_VERSION,
+    ...(scoped ? { activationScope: manifest.activationScope } : {}),
     releaseId: identifier(
       manifest.releaseId,
       "Runtime candidate release ID",

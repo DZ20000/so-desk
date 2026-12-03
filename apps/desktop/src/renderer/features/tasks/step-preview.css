@@ -1,0 +1,16 @@
+@layer pages {
+  .tasks-step-preview { position: relative; z-index: 2; flex: 0 1 auto; min-width: 0; }
+  .tasks-step-trigger.sv-button { width: auto; justify-content: flex-start; min-height: var(--control-sm); height: auto; padding: var(--space-1) var(--space-2); max-width: 100%; }
+  .tasks-step-trigger .sv-button-label { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; white-space: nowrap; font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .tasks-step-popover { width: 344px; max-width: calc(100vw - var(--space-8)); max-height: min(420px, calc(100vh - 80px)); padding: 0; overflow: auto; border: 1px solid var(--line-subtle); border-radius: var(--r-md); background: var(--bg-raised); color: var(--fg-primary); box-shadow: var(--shadow-popover); }
+  .tasks-step-popover > section { padding: var(--space-3) var(--space-4); display: grid; gap: var(--space-2); outline: none; }
+  .tasks-step-preview-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: var(--text-body); line-height: var(--leading-body); font-weight: var(--weight-strong); }
+  .tasks-step-preview-escape { color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); font-weight: var(--weight-regular); }
+  .tasks-preview-steps { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+  .tasks-preview-step { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: var(--space-2); padding: var(--space-2) 0; }
+  .tasks-preview-step-number, .tasks-preview-step-state { color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .tasks-preview-step-state { white-space: nowrap; }
+  .tasks-preview-step-title { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-body); line-height: var(--leading-body); font-weight: var(--weight-strong); }
+  .tasks-step-preview-status { margin: 0; color: var(--fg-secondary); font-size: var(--text-body); line-height: var(--leading-body); }
+  .tasks-step-preview-feedback { display: grid; justify-items: start; gap: var(--space-2); }
+}

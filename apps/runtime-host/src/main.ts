@@ -1,4 +1,12 @@
+import { runLocalMcpStdio } from "@sovereign/gateway/local-mcp-stdio";
+import { requestModel } from "./model-connection.js";
+import { loadVerifiedToolDefinitions } from "./tool-definitions-update.js";
+import { handleMaintenanceWorkerRequest } from "./maintenance-retirement.mjs";
+import { isRecord, requiredRecord, requiredString, boundedLimit } from "./request-values.js";
+import { taskContinuationOwnerOptions } from "./task-continuation-owner.js";
 import { randomUUID } from "node:crypto";
+import { handleTaskControlRequest } from "./task-control-requests.js";
+import { launchTaskRelatedConversation, openTaskRelatedConversation, registerTaskRelatedConversation } from "./task-related-open.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
@@ -115,41 +123,8 @@ function requiredParentPid(): number {
   return value;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
-function requiredRecord(
-  value: unknown,
-  label: string,
-): Record<string, unknown> {
-  if (!isRecord(value)) {
-    throw new Error(`${label} must be an object.`);
-  }
-  return value;
-}
 
-function requiredString(
-  value: unknown,
-  label: string,
-  maxLength = 4_096,
-): string {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    value.length > maxLength ||
-    /[\0]/u.test(value)
-  ) {
-    throw new Error(`${label} is invalid.`);
-  }
-  return value;
-}
-
-function boundedLimit(value: unknown, fallback = 100): number {
-  return typeof value === "number" && Number.isInteger(value)
-    ? Math.max(1, Math.min(value, 500))
-    : fallback;
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -510,6 +485,13 @@ class RemoteApprovalSurface implements ApprovalSurface {
   }
 }
 
+export function startRuntimeHost(): void {
+if (process.argv[2] === "--local-mcp-stdio") {
+  void runLocalMcpStdio().catch(() => {
+    process.stderr.write("Sovereign local MCP adapter could not start.\n");
+    process.exitCode = 1;
+  });
+} else {
 const sessionSecret = validateSessionSecret(
   requiredEnvironment("SCR_CONTROL_SESSION_SECRET", 128),
 );
@@ -742,10 +724,28 @@ async function dispatchControlRequest(
   switch (method) {
     case "state.get":
       return active.state();
+    case "maintenance.worker":
+      return handleMaintenanceWorkerRequest(params, { userDataPath, parentPid,
+        status: () => requiredCutoverGate().status(),
+        connectionIntent: () => active.maintenanceConnectionIntentForHandoff(),
+        assertResourceIdle: () => active.assertCutoverReadyForCutover(),
+      });
+    case "model.list":
+    case "model.text":
+      return await requestModel(method, params);
     case "runtime.start":
       return await active.start();
     case "runtime.stop":
       return await active.stop();
+    case "tool-definitions.update": {
+      const record = requiredRecord(params, "Verified tool-definition update");
+      const prepare = await loadVerifiedToolDefinitions({
+        slotRoot: requiredString(record.slotRoot, "Verified Runtime slot", 4096),
+        sha256: requiredString(record.sha256, "Verified Runtime digest", 64),
+      });
+      await active.applyToolDefinitionsUpdate(prepare);
+      return { scope: "tool-definitions", lifetime: "current-owner", runtimeReplaced: false, processId: process.pid };
+    }
     case "workspace.choose":
       return await active.chooseWorkspace();
     case "project.workspaces.read":
@@ -944,85 +944,30 @@ async function dispatchControlRequest(
       const record = requiredRecord(params, "Run cancellation parameters");
       return active.cancelRun(requiredString(record.runId, "Run id", 128));
     }
-    case "tasks.snapshot": {
-      const record = requiredRecord(params, "Task snapshot parameters");
-      const offset = record.offset === undefined ? 0 : record.offset;
-      const limit = record.limit === undefined ? 64 : record.limit;
-      if (
-        !Number.isSafeInteger(offset) ||
-        (offset as number) < 0 ||
-        (offset as number) > 500
-      ) {
-        throw new Error(
-          "Task snapshot offset must be an integer from 0 through 500.",
-        );
-      }
-      if (
-        !Number.isSafeInteger(limit) ||
-        (limit as number) < 1 ||
-        (limit as number) > 100
-      ) {
-        throw new Error(
-          "Task snapshot limit must be an integer from 1 through 100.",
-        );
-      }
-      return active.taskWorkspaceSnapshot(offset as number, limit as number);
-    }
-    case "tasks.get": {
-      const record = requiredRecord(params, "Task detail parameters");
-      const taskId = requiredString(record.taskId, "Task id", 128);
-      const messageLimit =
-        record.messageLimit === undefined
-          ? 200
-          : boundedLimit(record.messageLimit, 500);
-      const beforeSequence = record.beforeSequence;
-      if (beforeSequence !== undefined && (!Number.isSafeInteger(beforeSequence) || (beforeSequence as number) < 1)) {
-        throw new Error("Conversation cursor must be a positive safe integer.");
-      }
-      return active.taskDetail(taskId, messageLimit, beforeSequence as number | undefined);
-    }
-    case "tasks.coordination.operator-inbox": {
-      const record = requiredRecord(
-        params,
-        "Task coordination operator inbox parameters",
-      );
-      const taskId = requiredString(record.taskId, "Task id", 128);
-      const beforeSequence = record.beforeSequence;
-      const limit = record.limit === undefined ? 50 : record.limit;
-      if (
-        beforeSequence !== undefined &&
-        (!Number.isSafeInteger(beforeSequence) ||
-          (beforeSequence as number) < 1)
-      ) {
-        throw new Error(
-          "Coordination inbox cursor must be a positive safe integer.",
-        );
-      }
-      if (
-        !Number.isSafeInteger(limit) ||
-        (limit as number) < 1 ||
-        (limit as number) > 100
-      ) {
-        throw new Error(
-          "Coordination inbox limit must be an integer from 1 through 100.",
-        );
-      }
-      return active.taskCoordinationInbox(
-        taskId,
-        beforeSequence as number | undefined,
-        limit as number,
-      );
-    }
-    case "tasks.message.user": {
-      const record = requiredRecord(params, "Task message parameters");
-      return active.addTaskUserMessage(
-        requiredString(record.taskId, "Task id", 128),
-        requiredString(record.content, "Task message", 8_000),
-      );
-    }
+    case "tasks.snapshot":
+    case "tasks.organize":
+    case "tasks.get":
+    case "tasks.coordination.operator-inbox":
+    case "tasks.attachments.capabilities":
+    case "tasks.attachments.choose":
+    case "tasks.attachments.paste":
+    case "tasks.attachments.preview-image":
+    case "tasks.attachments.inspect":
+    case "tasks.message.user.with-attachments":
+    case "tasks.message.user":
+    case "tasks.continuation.read":
+    case "tasks.continuation.targets":
+    case "tasks.continuation.bind":
+    case "tasks.continuation.unbind":
+    case "tasks.continuation.retry":
+      return handleTaskControlRequest(active, method, params, (shellMethod, request) => channel.callShell(shellMethod, request));
     case "tool.invoke": {
       const record = requiredRecord(params, "Tool invocation parameters");
       const toolName = requiredString(record.toolName, "Tool name", 128);
+      if (toolName === "tasks.related.register") return registerTaskRelatedConversation(active, record.input);
+      if (toolName === "tasks.related.open") {
+        return openTaskRelatedConversation(active, record.input, url => launchTaskRelatedConversation(nativeAgentPath, url));
+      }
       if (!isDesktopDirectToolName(toolName)) {
         throw new Error(`Desktop tool is not exposed: ${toolName}`);
       }
@@ -1114,6 +1059,7 @@ void (async () => {
       approvalSurface,
       passiveCutoverCandidate: runtimeCutoverRole === "candidate",
       ...registeredConnectionOwner,
+      ...taskContinuationOwnerOptions(process.env, userDataPath, registeredConnectionOwner.onAuthoritativeGatewayConnection !== undefined),
       ...(gatewayBearerToken === undefined ? {} : { gatewayBearerToken }),
       onStateChanged: (state) => channel.event("state.changed", state),
     });
@@ -1125,6 +1071,7 @@ void (async () => {
       role: runtimeCutoverRole,
       adapter: {
         trafficStatus: () => active.getGatewayTrafficStatus(),
+        assertResourceIdle: () => active.assertCutoverReadyForCutover(),
         quiesceTraffic: () => active.quiesceForCutover(),
         waitForTrafficIdle: (expectedGeneration, timeoutMs) =>
           active.waitForCutoverIdle(expectedGeneration, timeoutMs),
@@ -1160,3 +1107,5 @@ void (async () => {
     await shutdownAndExit(1);
   }
 })();
+}
+}

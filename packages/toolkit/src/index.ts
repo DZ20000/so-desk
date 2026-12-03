@@ -386,6 +386,7 @@ export class ToolCatalog {
 
 const workspaceId = z.string().min(1).max(128);
 const relativePath = z.string().max(4_096);
+const workingDirectory = relativePath.transform(value => value === "." ? "" : value);
 const requiredRelativePath = z.string().min(1).max(4_096);
 const runId = z.string().min(1).max(128);
 const workflowStep = z.discriminatedUnion("kind", [
@@ -1054,7 +1055,7 @@ export function createBuiltinTools(
         code: z.string().min(1).max(1_048_576).optional(),
         scriptPath: requiredRelativePath.optional(),
         arguments: z.array(z.string().max(4_096)).max(128).optional(),
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         artifactPaths: z.array(requiredRelativePath).max(64).optional(),
         timeoutMs: z.number().int().min(1_000).max(900_000).optional(),
       },
@@ -1344,7 +1345,7 @@ export function createBuiltinTools(
       },
       {
         workspaceId,
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         columns: z.number().int().min(20).max(500).optional(),
         rows: z.number().int().min(5).max(200).optional(),
       },
@@ -1789,7 +1790,7 @@ export function createBuiltinTools(
         workspaceId,
         label: z.string().min(1).max(200),
         steps: z.array(workflowStep).min(1).max(20),
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         timeoutMs: z.number().int().min(1_000).max(3_600_000).optional(),
       },
       ({ principal }, input) =>
@@ -1952,7 +1953,7 @@ export function createBuiltinTools(
       {
         workspaceId,
         command: z.string().min(1).max(32_768),
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         timeoutMs: z.number().int().min(1_000).max(300_000).optional(),
       },
       ({ principal }, input) =>
@@ -1990,7 +1991,7 @@ export function createBuiltinTools(
       {
         workspaceId,
         command: z.string().min(1).max(32_768),
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         timeoutMs: z.number().int().min(1_000).max(300_000).optional(),
       },
       async ({ principal }, input) =>
@@ -2500,7 +2501,7 @@ export function createDeveloperEssentialsToolPack(
       },
       {
         workspaceId,
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         timeoutMs: z.number().int().min(1_000).max(3_600_000).optional(),
       },
       ({ principal }, input) =>
@@ -2546,7 +2547,7 @@ export function createDeveloperEssentialsToolPack(
       },
       {
         workspaceId,
-        cwd: relativePath.optional(),
+        cwd: workingDirectory.optional(),
         timeoutMs: z.number().int().min(1_000).max(3_600_000).optional(),
       },
       ({ principal }, input) =>

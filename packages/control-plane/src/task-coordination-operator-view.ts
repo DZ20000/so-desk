@@ -38,24 +38,7 @@ export class TaskCoordinationOperatorView extends TaskCoordinationDiscovery {
   operatorInbox(
     input: TaskCoordinationOperatorInboxInput,
   ): TaskCoordinationOperatorInbox {
-    // A read snapshot keeps ownership, counters and messages coherent with other
-    // database connections. This also composes with an existing caller transaction.
-    this.database.exec("SAVEPOINT task_coordination_operator_read");
-    try {
-      const result = this.#snapshot(input);
-      this.database.exec("RELEASE SAVEPOINT task_coordination_operator_read");
-      return result;
-    } catch (error) {
-      try {
-        this.database.exec(
-          "ROLLBACK TO SAVEPOINT task_coordination_operator_read",
-        );
-        this.database.exec("RELEASE SAVEPOINT task_coordination_operator_read");
-      } catch {
-        /* Preserve the original error. */
-      }
-      throw error;
-    }
+    return this.readSnapshot(() => this.#snapshot(input));
   }
 
   #snapshot(

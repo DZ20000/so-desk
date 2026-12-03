@@ -1,19 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   TASK_COORDINATION_OPERATOR_INBOX_SCHEMA_VERSION,
   type TaskCoordinationMessage,
   type TaskCoordinationOperatorInbox,
 } from "../src/shared.js";
-import {
-  loadTaskCoordinationInbox,
-  taskCoordinationPendingText,
-  validateTaskCoordinationInbox,
-} from "../src/renderer/task-coordination-inbox.js";
-import {
-  TASK_BOARD_PHRASES,
-  translateTaskBoardPattern,
-} from "../src/renderer/task-board-localization.js";
+import { validateTaskCoordinationInbox } from "../src/renderer/features/tasks/coordination-integrity.js";
 import {
   COORDINATION_TEST_TIMESTAMPS,
   coordinationMessage,
@@ -63,8 +55,8 @@ function inbox(
   };
 }
 
-describe("Task coordination inbox presentation model", () => {
-  it("accepts a bounded increasing page and labels pending work", () => {
+describe("Task coordination inbox integrity", () => {
+  it("accepts a bounded increasing page", () => {
     const page = inbox([message(2), message(3)], {
       pendingCount: 4,
       firstSequence: 2,
@@ -75,8 +67,6 @@ describe("Task coordination inbox presentation model", () => {
     expect(() =>
       validateTaskCoordinationInbox("recipient-task", page),
     ).not.toThrow();
-    expect(taskCoordinationPendingText(0)).toBe("No coordination pending");
-    expect(taskCoordinationPendingText(4)).toBe("4 coordination pending");
   });
 
   it("rejects mixed Task identity, duplicate ordering and false cursors", () => {
@@ -486,89 +476,4 @@ describe("Task coordination inbox presentation model", () => {
       ).toThrow("causal delivery history");
     },
   );
-
-  it("loads only the read-only operator endpoint and isolates malformed responses", async () => {
-    const getTaskCoordinationInbox = vi.fn(async () => inbox());
-    const loaded = await loadTaskCoordinationInbox(
-      { getTaskCoordinationInbox },
-      "recipient-task",
-    );
-    expect(getTaskCoordinationInbox).toHaveBeenCalledWith(
-      "recipient-task",
-      undefined,
-      50,
-    );
-    expect(loaded.error).toBeNull();
-    expect(loaded.inbox?.messages).toHaveLength(1);
-
-    const older = await loadTaskCoordinationInbox(
-      { getTaskCoordinationInbox },
-      "recipient-task",
-      2,
-      12,
-    );
-    expect(getTaskCoordinationInbox).toHaveBeenLastCalledWith(
-      "recipient-task",
-      2,
-      12,
-    );
-    expect(older.error).toBeNull();
-
-    getTaskCoordinationInbox.mockResolvedValueOnce(
-      inbox([message(2)], {
-        firstSequence: 2,
-        lastSequence: 2,
-        nextBeforeSequence: 2,
-        truncated: true,
-      }),
-    );
-    const repeatedCursor = await loadTaskCoordinationInbox(
-      { getTaskCoordinationInbox },
-      "recipient-task",
-      2,
-    );
-    expect(repeatedCursor.inbox).toBeNull();
-    expect(repeatedCursor.error).toEqual(
-      expect.objectContaining({ message: "Coordination inbox cursor did not move backwards." }),
-    );
-
-    getTaskCoordinationInbox.mockResolvedValueOnce(
-      inbox([], { taskId: "wrong-task" }),
-    );
-    const rejected = await loadTaskCoordinationInbox(
-      { getTaskCoordinationInbox },
-      "recipient-task",
-    );
-    expect(rejected.inbox).toBeNull();
-    expect(rejected.error).toBeInstanceOf(Error);
-  });
-
-  it("localizes stale snapshot times and last-known counters", () => {
-    const phrases = new Map(TASK_BOARD_PHRASES);
-    expect(phrases.get("Coordination status unavailable.")).toBe(
-      "协调状态不可用。",
-    );
-    expect(phrases.get("Last known: No coordination pending")).toBe(
-      "上次已知：没有待处理协调消息",
-    );
-    expect(phrases.get("Last known: No unread coordination")).toBe(
-      "上次已知：没有未读协调消息",
-    );
-    expect(
-      translateTaskBoardPattern(
-        "Coordination messages and counts updated 2026-08-30 16:00.",
-      ),
-    ).toBe("协调消息和计数更新于 2026-08-30 16:00。");
-    expect(
-      translateTaskBoardPattern(
-        "Coordination messages and counts may be out of date. Last updated 2026-08-30 16:00.",
-      ),
-    ).toBe("协调消息和计数可能已过期，上次更新于 2026-08-30 16:00。");
-    expect(
-      translateTaskBoardPattern("Last known: 7 coordination unread"),
-    ).toBe("上次已知：7 条协调消息未读");
-    expect(
-      translateTaskBoardPattern("Last known: 12 coordination pending"),
-    ).toBe("上次已知：12 条协调消息待处理");
-  });
 });

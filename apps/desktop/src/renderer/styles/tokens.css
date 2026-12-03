@@ -1,0 +1,139 @@
+/* V2 semantic tokens. Components and features reference these variables only. */
+@layer tokens {
+  :root {
+    color-scheme: light;
+    --font-scale: 1;
+    --bg-base: #f3f3f4;
+    --bg-base-solid: #f3f3f4;
+    --bg-plane: #ffffff;
+    --bg-raised: #ffffff;
+    --bg-inset: #f6f6f7;
+    --bg-field: #ffffff;
+    --fg-primary: #1b1b1d;
+    --fg-secondary: #5e5e66;
+    --fg-tertiary: #6b6b73;
+    --fg-disabled: #a9a9b0;
+    --line-subtle: rgb(0 0 0 / 0.06);
+    --line: rgb(0 0 0 / 0.09);
+    --line-control: rgb(0 0 0 / 0.16);
+    --line-control-strong: rgb(0 0 0 / 0.44);
+    --fill-hover: rgb(0 0 0 / 0.045);
+    --fill-pressed: rgb(0 0 0 / 0.08);
+    --fill-selected: rgb(0 0 0 / 0.06);
+    --fill-secondary: rgb(0 0 0 / 0.06);
+    --fill-secondary-hover: rgb(0 0 0 / 0.09);
+    --fill-secondary-pressed: rgb(0 0 0 / 0.12);
+    --ink: #1b1b1d;
+    --ink-hover: #313136;
+    --ink-pressed: #000000;
+    --fg-on-ink: #ffffff;
+    --accent: #2b63cc;
+    --accent-selection: rgb(43 99 204 / 0.18);
+    --unread: var(--fg-primary);
+    --bubble-operator: var(--fill-secondary);
+    --bubble-pending-line: var(--line-control);
+    --success-fg: var(--fg-secondary);
+    --success-dot: var(--fg-secondary);
+    --success-soft: var(--fill-secondary);
+    --warning-fg: var(--fg-primary);
+    --warning-dot: var(--fg-secondary);
+    --warning-soft: var(--fill-secondary);
+    --danger-fg: var(--fg-primary);
+    --danger-dot: var(--fg-secondary);
+    --danger-soft: var(--fill-secondary);
+    --danger-solid: var(--ink);
+    --info-fg: var(--fg-secondary);
+    --info-soft: var(--fill-secondary);
+    --risk-normal: var(--fg-secondary);
+    --risk-elevated: var(--fg-primary);
+    --risk-destructive: var(--fg-primary);
+    --caption-close-bg: var(--fill-hover);
+    --caption-close-fg: var(--fg-primary);
+    --scrollbar-thumb: rgb(0 0 0 / 0.24);
+    --scrollbar-thumb-active: rgb(0 0 0 / 0.36);
+    --shadow-popover: 0 0 0 1px rgb(0 0 0 / 0.06), 0 8px 24px rgb(0 0 0 / 0.12);
+    --shadow-dialog: 0 0 0 1px rgb(0 0 0 / 0.06), 0 24px 64px rgb(0 0 0 / 0.18);
+    --shadow-drawer: -1px 0 0 rgb(0 0 0 / 0.06), -16px 0 48px rgb(0 0 0 / 0.12);
+    --backdrop: rgb(0 0 0 / 0.18);
+
+    --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px;
+    --space-6: 24px; --space-8: 32px; --space-10: 40px;
+    --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-xl: 16px; --r-full: 999px;
+    --control-sm: 28px; --control-md: 32px;
+    --band-h: 44px; --sidebar-w: 248px; --rail-w: 56px; --inspector-w: 360px;
+    --status-line-h: 28px; --strip-h: 36px;
+
+    --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+    --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Courier New", monospace;
+    --weight-regular: 400;
+    --weight-strong: 600;
+    --text-caption: calc(12px * var(--font-scale));   --leading-caption: calc(16px * var(--font-scale));
+    --text-small: calc(13px * var(--font-scale));     --leading-small: calc(18px * var(--font-scale));
+    --text-body: calc(14px * var(--font-scale));      --leading-body: calc(20px * var(--font-scale));
+    --leading-reading: calc(22px * var(--font-scale));
+    --text-title: calc(16px * var(--font-scale));     --leading-title: calc(22px * var(--font-scale));
+    --text-display: calc(18px * var(--font-scale));   --leading-display: calc(26px * var(--font-scale));
+    --text-mono: calc(13px * var(--font-scale));      --leading-mono: calc(20px * var(--font-scale));
+
+    --dur-1: 80ms; --dur-2: 120ms; --dur-3: 180ms; --dur-4: 240ms;
+    --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --ease-exit: cubic-bezier(0.3, 0, 1, 1);
+  }
+  :root:lang(zh-CN) {
+    --leading-small: calc(20px * var(--font-scale));
+    --leading-reading: calc(24px * var(--font-scale));
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg-base: #1a1a1c;
+    --bg-base-solid: #1a1a1c;
+    --bg-plane: #212124;
+    --bg-raised: #2a2a2e;
+    --bg-inset: #19191b;
+    --bg-field: rgb(255 255 255 / 0.04);
+    --fg-primary: #ececef;
+    --fg-secondary: #a9a9b2;
+    --fg-tertiary: #9898a1;
+    --fg-disabled: #5e5e66;
+    --line-subtle: rgb(255 255 255 / 0.06);
+    --line: rgb(255 255 255 / 0.09);
+    --line-control: rgb(255 255 255 / 0.14);
+    --line-control-strong: rgb(255 255 255 / 0.4);
+    --fill-hover: rgb(255 255 255 / 0.05);
+    --fill-pressed: rgb(255 255 255 / 0.08);
+    --fill-selected: rgb(255 255 255 / 0.07);
+    --fill-secondary: rgb(255 255 255 / 0.08);
+    --fill-secondary-hover: rgb(255 255 255 / 0.11);
+    --fill-secondary-pressed: rgb(255 255 255 / 0.14);
+    --ink: #ececef;
+    --ink-hover: #ffffff;
+    --ink-pressed: #d4d4d8;
+    --fg-on-ink: #1a1a1c;
+    --accent: #7fa6f5;
+    --accent-selection: rgb(127 166 245 / 0.22);
+    --success-fg: var(--fg-secondary);
+    --success-dot: var(--fg-secondary);
+    --success-soft: var(--fill-secondary);
+    --warning-fg: var(--fg-primary);
+    --warning-dot: var(--fg-secondary);
+    --warning-soft: var(--fill-secondary);
+    --danger-fg: var(--fg-primary);
+    --danger-dot: var(--fg-secondary);
+    --danger-soft: var(--fill-secondary);
+    --danger-solid: var(--ink);
+    --info-fg: var(--fg-secondary);
+    --info-soft: var(--fill-secondary);
+    --scrollbar-thumb: rgb(255 255 255 / 0.22);
+    --scrollbar-thumb-active: rgb(255 255 255 / 0.34);
+    --shadow-popover: 0 0 0 1px rgb(255 255 255 / 0.08), 0 8px 24px rgb(0 0 0 / 0.5);
+    --shadow-dialog: 0 0 0 1px rgb(255 255 255 / 0.08), 0 24px 64px rgb(0 0 0 / 0.6);
+    --shadow-drawer: -1px 0 0 rgb(255 255 255 / 0.08), -16px 0 48px rgb(0 0 0 / 0.5);
+    --backdrop: rgb(0 0 0 / 0.45);
+  }
+  /* Window material: only the base layer becomes translucent; content planes stay opaque. */
+  :root[data-window-material="mica"] { --bg-base: transparent; }
+  @media (prefers-reduced-motion: reduce) {
+    :root { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --dur-4: 0ms; }
+  }
+  :root[data-reduced-motion="true"] { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --dur-4: 0ms; }
+}

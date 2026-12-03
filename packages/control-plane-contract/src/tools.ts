@@ -1,4 +1,10 @@
 export type DesktopDirectToolName =
+  | "tasks.related.register"
+  | "tasks.get"
+  | "conversations.creation_route"
+  | "conversations.create"
+  | "conversations.create_status"
+  | "conversations.create_recover"
   | "terminal.session.list"
   | "terminal.session.read"
   | "terminal.session.create"

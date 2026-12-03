@@ -10,11 +10,11 @@ import { TaskWorkspaceSnapshotAssembler } from "../../apps/desktop/src/renderer/
 import { fixture } from "./task-registry-fixture.js";
 
 describe("task registry capacity", () => {
-  it("bounds stored conversation history to the newest 500 messages", async () => {
+  it("pages the newest 500 messages while retaining the older conversation history", async () => {
     const { workspace, registry } = await fixture();
     const task = registry.createTask(
       {
-        title: "Bounded conversation",
+        title: "Paged conversation",
         agentId: "agent-bounded",
         agentName: "Bounded Agent",
       },
@@ -41,7 +41,9 @@ describe("task registry capacity", () => {
       sequence: 506,
       content: "Message 505",
     });
-    expect(detail.task.messageCount).toBe(500);
+    expect(detail.task.messageCount).toBe(506);
+    const older = registry.detail(task.id, 500, detail.messages[0]!.sequence);
+    expect(older.messages.map(message => message.sequence)).toEqual([1, 2, 3, 4, 5, 6]);
     registry.close();
   });
 
@@ -181,7 +183,7 @@ describe("task registry capacity", () => {
     registry.close();
   });
 
-  it("bounds total retained conversation messages across all tasks", async () => {
+  it("keeps each committed conversation message across tasks beyond 2,000 messages", async () => {
     const { workspace, registry, databasePath } = await fixture();
     const tasks = Array.from({ length: 5 }, (_, index) =>
       registry.createTask(
@@ -195,8 +197,7 @@ describe("task registry capacity", () => {
       ),
     );
     // Five creation messages + 1,994 synthetic assistant messages = 1,999.
-    // Setup stays below both limits; every boundary crossing below is a real,
-    // separately committed API call. Sustained-append timing is a separate check.
+    // Exercise each append across the former global retention boundary.
     seedAssistantHistory(databasePath, tasks.map((task, index) => ({
       taskId: task.id, taskNumber: index + 1, count: index < 4 ? 450 : 194,
     })));
@@ -214,7 +215,7 @@ describe("task registry capacity", () => {
           sequence: messageIndex + 2, content: `Task 5 message ${messageIndex + 1}`,
         });
         // A second connection must see each committed result, not an open batch.
-        expect(storedCount.get()).toMatchObject({ count: 2000 });
+        expect(storedCount.get()).toMatchObject({ count: 2_000 + messageIndex - 194 });
         expect(storedMessage.get(tasks[4]!.id, messageIndex + 2)).toMatchObject({ content: `Task 5 message ${messageIndex + 1}` });
       }
     } finally { observer.close(); }
@@ -222,7 +223,7 @@ describe("task registry capacity", () => {
     const total = snapshot.projects
       .flatMap((project) => project.tasks)
       .reduce((count, task) => count + task.messageCount, 0);
-    expect(total).toBe(2_000);
+    expect(total).toBe(2_255);
     expect(registry.detail(tasks.at(-1)!.id, 500).messages.at(-1)).toMatchObject({
       content: "Task 5 message 450",
     });
@@ -230,14 +231,14 @@ describe("task registry capacity", () => {
     const reopened = new TaskRegistry({ databasePath });
     try {
       expect(reopened.snapshot().projects.flatMap((project) => project.tasks)
-        .reduce((count, task) => count + task.messageCount, 0)).toBe(2000);
+        .reduce((count, task) => count + task.messageCount, 0)).toBe(2_255);
       expect(reopened.detail(tasks[4]!.id, 500).messages.at(-1)).toMatchObject({
         sequence: 451, content: "Task 5 message 450",
       });
     } finally { reopened.close(); }
   }, 60_000);
 
-  it("preserves a monotonic message sequence when global pruning reaches an old task", async () => {
+  it("preserves an older task and its message sequence when other tasks accumulate history", async () => {
     const { workspace, registry, databasePath } = await fixture();
     const anchor = registry.createTask(
       { title: "Old anchor task" },
@@ -256,8 +257,7 @@ describe("task registry capacity", () => {
       ),
     );
     // Prepare 1,994 assistant messages plus five creation messages: 1,999.
-    // Six real API appends below bring all four busy Tasks to their bounds
-    // and execute the global pruning that removes the old anchor's history.
+    // Six real API appends below take the history beyond the former global limit.
     // This is a sequence-correctness test, not a 2,000-commit throughput test.
     const seededCounts = [499, 499, 499, 497] as const;
     seedAssistantHistory(databasePath, busyTasks.map((task, index) => ({
@@ -285,7 +285,7 @@ describe("task registry capacity", () => {
       expect(registry.detail(task.id, 500).messages.at(-1)?.sequence).toBe(501);
     }
     const before = registry.detail(anchor.id, 10);
-    expect(before.messages).toEqual([]);
+    expect(before.messages).toMatchObject([{ sequence: 1, role: "system" }]);
     const after = registry.addUserMessage(anchor.id, "Anchor follow-up");
     expect(after.messages.at(-1)).toMatchObject({
       sequence: 2,
@@ -298,8 +298,9 @@ describe("task registry capacity", () => {
     const reopened = new TaskRegistry({ databasePath });
     try {
       const persisted = reopened.detail(anchor.id, 10);
-      expect(persisted.messages).toHaveLength(1);
-      expect(persisted.messages[0]).toMatchObject({
+      expect(persisted.messages).toHaveLength(2);
+      expect(persisted.messages[0]).toMatchObject({ sequence: 1, role: "system" });
+      expect(persisted.messages[1]).toMatchObject({
         sequence: 2, role: "user", content: "Anchor follow-up", acknowledgedAt: null,
       });
       expect(persisted.task.unreadUserMessageCount).toBe(1);
@@ -412,87 +413,4 @@ describe("task registry capacity", () => {
     registry.close();
   }, 60_000);
 
-  // This deliberately fills the 500-message per-task bound; keep the budget explicit.
-  it("never silently prunes unacknowledged user messages at the per-task limit", async () => {
-    const { workspace, registry } = await fixture();
-    const task = registry.createTask(
-      {
-        title: "Pending user message retention",
-        status: "running",
-        agentId: "retention-agent",
-      },
-      "chatgpt-web",
-      workspace,
-    );
-    for (let index = 0; index < 500; index += 1) {
-      registry.addUserMessage(task.id, `Pending user message ${index + 1}`);
-    }
-    expect(() =>
-      registry.addUserMessage(
-        task.id,
-        "Must be rejected, not silently dropped",
-      ),
-    ).toThrowError(expect.objectContaining({ code: "POLICY_DENIED" }));
-    const detail = registry.detail(task.id, 500);
-    expect(detail.messages).toHaveLength(500);
-    expect(detail.messages[0]).toMatchObject({
-      sequence: 2,
-      role: "user",
-      content: "Pending user message 1",
-      acknowledgedAt: null,
-    });
-    expect(detail.messages.at(-1)).toMatchObject({
-      sequence: 501,
-      content: "Pending user message 500",
-    });
-    expect(detail.task.unreadUserMessageCount).toBe(500);
-    registry.close();
-  }, 60_000);
-
-  it("never silently prunes unacknowledged user messages at the global limit", async () => {
-    const { workspace, registry } = await fixture();
-    const tasks = Array.from({ length: 4 }, (_, index) =>
-      registry.createTask(
-        {
-          title: `Pending global conversation ${index + 1}`,
-          status: "running",
-          agentId: `pending-agent-${index + 1}`,
-        },
-        "chatgpt-web",
-        workspace,
-      ),
-    );
-    for (const [taskIndex, task] of tasks.entries()) {
-      for (let messageIndex = 0; messageIndex < 500; messageIndex += 1) {
-        registry.addUserMessage(
-          task.id,
-          `Pending global ${taskIndex + 1}-${messageIndex + 1}`,
-        );
-      }
-    }
-    const overflow = registry.createTask(
-      {
-        title: "Global pending overflow",
-        status: "running",
-        agentId: "overflow-agent",
-      },
-      "chatgpt-web",
-      workspace,
-    );
-    expect(() =>
-      registry.addUserMessage(overflow.id, "Must remain rejected"),
-    ).toThrowError(expect.objectContaining({ code: "POLICY_DENIED" }));
-    const snapshot = registry.snapshot();
-    const total = snapshot.projects
-      .flatMap((project) => project.tasks)
-      .reduce((count, task) => count + task.messageCount, 0);
-    expect(total).toBe(2_000);
-    expect(registry.detail(overflow.id).messages).toEqual([]);
-    expect(registry.detail(tasks[0]!.id, 500).messages[0]).toMatchObject({
-      sequence: 2,
-      content: "Pending global 1-1",
-      acknowledgedAt: null,
-    });
-    registry.close();
-  }, 60_000);
 });

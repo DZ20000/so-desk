@@ -7,14 +7,15 @@
     "moduleResolution": "Bundler",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["node", "vite/client"],
-    "isolatedModules": true
+    "isolatedModules": true,
+    "jsx": "react-jsx"
   },
   "include": [
     "src/**/*.ts",
+    "src/**/*.tsx",
     "vite.main.config.ts",
     "vite.preload.config.ts",
     "vite.approval-preload.config.ts",
-    "vite.renderer.config.ts",
-    "vite.visual.config.ts"
+    "vite.renderer.config.ts"
   ]
 }

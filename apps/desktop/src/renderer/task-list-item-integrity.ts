@@ -1,4 +1,5 @@
 import type { DesktopTaskListItem } from "../shared.js";
+import { validateTaskLatestReport } from "./task-latest-report-integrity.js";
 
 function assertNonNegativeSafeInteger(
   value: number,
@@ -23,6 +24,7 @@ function assertOptionalProgressNumber(
 }
 
 export function validateTaskListItemIntegrity(task: DesktopTaskListItem): void {
+  validateTaskLatestReport(task.latestReport);
   assertNonNegativeSafeInteger(task.messageCount, task.id, "message count");
   assertNonNegativeSafeInteger(
     task.coordinationPendingCount,

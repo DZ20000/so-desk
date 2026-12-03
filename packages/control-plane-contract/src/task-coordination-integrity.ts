@@ -39,6 +39,9 @@ function derivedState(
     return "read";
   }
   if (expired) return "expired";
+  if (message.recipient.addressMode === "agent" && !message.recipient.ownershipCurrent) {
+    return "recipient-changed";
+  }
   if (message.readAt !== null) return "read";
   if (message.deliveredAt !== null) return "delivered";
   if (!message.recipient.principalCurrent) return "recipient-changed";
@@ -54,6 +57,25 @@ export function validateTaskCoordinationMessageCausality(
   message: TaskCoordinationMessage,
   generatedAt: string,
 ): void {
+  if (message.deliveryMode !== undefined && message.deliveryMode !== "pull" && message.deliveryMode !== "piggyback") {
+    inconsistentDeliveryHistory("delivery mode is unsupported");
+  }
+  const addressMode = message.recipient.addressMode;
+  if (addressMode !== undefined && addressMode !== "task" && addressMode !== "agent") {
+    inconsistentDeliveryHistory("recipient address mode is unsupported");
+  }
+  if (addressMode === "agent" && (message.recipient.intendedAgentId === null ||
+      (message.recipient.deliveredAgentId !== null &&
+       message.recipient.deliveredAgentId !== message.recipient.intendedAgentId))) {
+    inconsistentDeliveryHistory("exact Agent mail was delivered to another identity");
+  }
+  const attachments = message.attachments;
+  if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 8
+    || attachments.some(reference => typeof reference !== "object" || reference === null
+      || reference.scope !== "workspace" || reference.taskId !== message.sender.taskId)
+    || new Set(attachments.map(reference => reference.id)).size !== attachments.length)) {
+    inconsistentDeliveryHistory("attachments are not distinct workspace references from the sender Task");
+  }
   const generated = timestamp(generatedAt, "snapshot generation time");
   const created = timestamp(message.createdAt, "creation time");
   if (generated === null || created === null || created > generated) {

@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -9,6 +9,7 @@ import {
   verifyPortablePackage,
   writeJsonAtomic,
 } from "./release-metadata.mjs";
+import { MAINTENANCE_RESOURCES } from "./maintenance-resources.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(projectRoot, "..", "..");
@@ -57,6 +58,11 @@ const rendererTrustedKeysSource = resolve(
   "renderer-trusted-keys.json",
 );
 const componentSources = [
+  ...MAINTENANCE_RESOURCES.map((resource) => ({
+    path: resource.path,
+    source: resolve(runtimeResources, resource.path),
+    label: "Staged maintenance " + resource.key,
+  })),
   {
     path: "SovereignCodeRuntime.exe",
     source: releaseExecutable,
@@ -110,7 +116,11 @@ if (source.dirty && process.env.SCR_REQUIRE_CLEAN_PACKAGE === "1") {
   );
 }
 
+let outputCreated = false;
 try {
+  await mkdir(artifactsRoot, { recursive: true });
+  await mkdir(outputRoot);
+  outputCreated = true;
   await mkdir(resolve(outputRoot, "node"), { recursive: true });
   await mkdir(resolve(outputRoot, "native", "bin"), { recursive: true });
   await Promise.all(
@@ -174,28 +184,9 @@ try {
     productVersion: product.version,
   });
 
-  const oldEntries = await readdir(artifactsRoot, { withFileTypes: true });
-  const oldPortables = oldEntries
-    .filter(
-      (entry) =>
-        entry.isDirectory() &&
-        entry.name.startsWith("portable-") &&
-        entry.name !== buildId,
-    )
-    .sort((left, right) => right.name.localeCompare(left.name))
-    .slice(3);
-  for (const entry of oldPortables) {
-    await rm(resolve(artifactsRoot, entry.name), {
-      recursive: true,
-      force: true,
-      maxRetries: 2,
-      retryDelay: 100,
-    }).catch(() => {});
-  }
-
   console.log(outputRoot);
 } catch (error) {
-  await rm(outputRoot, {
+  if (outputCreated) await rm(outputRoot, {
     recursive: true,
     force: true,
     maxRetries: 2,

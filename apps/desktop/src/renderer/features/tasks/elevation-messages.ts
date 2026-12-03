@@ -1,0 +1,35 @@
+import { defineMessages } from "../../i18n/index.js";
+
+export const elevationMessages = defineMessages({
+  "tasks.elevation.title": { en: "Administrator operations for this task", "zh-CN": "此任务的管理员操作" },
+  "tasks.elevation.pending": { en: "Waiting for your approval", "zh-CN": "等待你批准" },
+  "tasks.elevation.awaiting-uac": { en: "Waiting for Windows confirmation", "zh-CN": "等待 Windows 系统确认" },
+  "tasks.elevation.running": { en: "Running approved steps", "zh-CN": "正在执行已批准步骤" },
+  "tasks.elevation.revoking": { en: "Later steps revoked", "zh-CN": "已撤销后续步骤" },
+  "tasks.elevation.succeeded": { en: "Completed · administrator channel closed", "zh-CN": "已完成 · 管理员通道已关闭" },
+  "tasks.elevation.failed": { en: "Failed · later steps did not continue", "zh-CN": "执行失败 · 未继续后续步骤" },
+  "tasks.elevation.denied": { en: "Denied · no operation started", "zh-CN": "已拒绝 · 没有启动操作" },
+  "tasks.elevation.cancelled": { en: "Cancelled", "zh-CN": "已取消" },
+  "tasks.elevation.expired": { en: "Authorization expired", "zh-CN": "许可已过期" },
+  "tasks.elevation.outcome-unknown": { en: "Result needs verification · do not retry yet", "zh-CN": "结果待核对 · 不要直接重试" },
+  "tasks.elevation.trusted": { en: "Task administrator authorization is active", "zh-CN": "本任务管理员授权有效" },
+  "tasks.elevation.trustedDone": { en: "Plan completed · task administrator authorization is active", "zh-CN": "计划已完成 · 本任务管理员授权有效" },
+  "tasks.elevation.trustedFailed": { en: "Plan failed · task administrator authorization is active", "zh-CN": "计划失败 · 本任务管理员授权有效" },
+  "tasks.elevation.progress": { en: "{completed} / {approved} steps", "zh-CN": "{completed} / {approved} 步" },
+  "tasks.elevation.fixedSteps": { en: "{count} fixed steps", "zh-CN": "{count} 个固定步骤" },
+  "tasks.elevation.detail.trusted": { en: "Later administrator plans for this task do not need another approval. Revoke this authorization at any time; it ends when the task ends, ownership changes, or SO exits.", "zh-CN": "同一任务后续新增的管理员计划无需重复批准，可随时撤销。授权至任务结束、归属改变或 SO 退出时失效。" },
+  "tasks.elevation.detail.pending": { en: "Review the operations in Sovereign's native authorization window. Approval is handled there.", "zh-CN": "请在 Sovereign 的本机授权窗口查看具体操作并决定是否批准。" },
+  "tasks.elevation.detail.uac": { en: "Confirm elevation in Windows yourself. SO's main process continues with normal permissions.", "zh-CN": "由你亲自确认 Windows 提权；SO 主程序仍以普通权限运行。" },
+  "tasks.elevation.detail.running": { en: "Only the listed operations run. New operations or script changes require approval again.", "zh-CN": "只执行已列明的操作。新增操作或修改脚本需要重新批准。" },
+  "tasks.elevation.detail.ended": { en: "Ending authorization does not automatically undo system changes already made.", "zh-CN": "已完成的系统修改不会因许可结束而自动恢复。" },
+  "tasks.elevation.expiry": { en: "New steps authorized until {time}; steps already started keep their own time limit.", "zh-CN": "新步骤授权至 {time}；已开始的步骤按独立时限结束。" },
+  "tasks.elevation.revokeTask": { en: "Revoke task administrator authorization", "zh-CN": "撤销本任务管理员授权" },
+  "tasks.elevation.revokeNext": { en: "Revoke later operations", "zh-CN": "撤销后续操作" },
+  "tasks.elevation.stop": { en: "Stop current execution", "zh-CN": "停止当前执行" },
+  "tasks.elevation.revokingNotice": { en: "Requesting revocation of later operations…", "zh-CN": "正在撤销后续操作…" },
+  "tasks.elevation.stoppingNotice": { en: "Requesting stop. Changes already made may remain.", "zh-CN": "正在请求停止。可能保留已发生的修改。" },
+  "tasks.elevation.uncertain": { en: "Revocation is not confirmed. Check the task state; a connection failure does not mean execution stopped.", "zh-CN": "撤销结果尚未确认，请核对任务状态。连接失败不表示操作已停止。" },
+  "tasks.elevation.unavailable": { en: "This connection cannot revoke authorization. Use the native authorization window.", "zh-CN": "此连接暂不支持撤销，请使用本机授权窗口。" },
+});
+
+export const useElevationT = elevationMessages.useT;

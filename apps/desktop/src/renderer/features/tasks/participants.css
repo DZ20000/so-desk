@@ -1,0 +1,10 @@
+@layer pages {
+  .task-contributors { display: grid; gap: var(--space-2); min-width: 0; }
+  .task-contributors-note { margin: 0; color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); overflow-wrap: anywhere; }
+  .task-contributors-list { list-style: none; margin: 0; padding: 0; }
+  .task-contributor { display: grid; gap: var(--space-1); min-width: 0; padding-block: var(--space-2); border-bottom: 1px solid var(--line-subtle); }
+  .task-contributor-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1) var(--space-2); min-width: 0; }
+  .task-contributor-heading strong { flex: 1; min-width: 0; color: var(--fg-primary); font-size: var(--text-small); line-height: var(--leading-small); font-weight: var(--weight-strong); overflow-wrap: anywhere; }
+  .task-contributor-heading span { color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .task-contributor-assignment { margin: 0; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-small); white-space: pre-wrap; overflow-wrap: anywhere; }
+}

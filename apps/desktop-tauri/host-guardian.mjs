@@ -1,6 +1,24 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
+import { createHash } from "node:crypto";
+
+const maintenanceModulePath = new URL("./maintenance-owner.mjs", import.meta.url);
+const maintenanceModuleBefore = await lstat(maintenanceModulePath);
+if (!maintenanceModuleBefore.isFile() || maintenanceModuleBefore.isSymbolicLink() || maintenanceModuleBefore.nlink !== 1 || maintenanceModuleBefore.size !== 5719) throw new Error("MAINTENANCE_OWNER_INTEGRITY_FAILED");
+const maintenanceModuleFile = await open(maintenanceModulePath, "r");
+let maintenanceModuleBytes;
+try {
+  const opened = await maintenanceModuleFile.stat();
+  if (opened.ino !== maintenanceModuleBefore.ino || opened.dev !== maintenanceModuleBefore.dev || opened.nlink !== 1 || opened.size !== 5719) throw new Error("MAINTENANCE_OWNER_INTEGRITY_FAILED");
+  const buffer = Buffer.alloc(5720);
+  const { bytesRead } = await maintenanceModuleFile.read(buffer, 0, buffer.length, 0);
+  maintenanceModuleBytes = buffer.subarray(0, bytesRead);
+  if (bytesRead !== 5719 || createHash("sha256").update(maintenanceModuleBytes).digest("hex") !== "e5879159b3838c53fb7cc6c90e85d00ed993f0ed5164027bbee60a319052e827") throw new Error("MAINTENANCE_OWNER_INTEGRITY_FAILED");
+} finally { await maintenanceModuleFile.close(); }
+// Import the verified bytes, not the pathname, so a subsequent path replacement
+// cannot execute a different helper between verification and module loading.
+const { maintenanceExternalTrafficAllowed, readMaintenanceOwner } = await import("data:text/javascript;base64," + maintenanceModuleBytes.toString("base64"));
 
 const DEFAULT_RESTART_DELAYS_MS = [2_000, 5_000, 10_000, 30_000, 60_000];
 const RESTART_WINDOW_MS = 10 * 60_000;
@@ -160,6 +178,19 @@ function sanitizeRestartEnvironment() {
   return environment;
 }
 
+async function maintenanceOwnsRecovery(controlPath, incidentPath) {
+  const state = await readMaintenanceOwner(dirname(dirname(controlPath)));
+  if (maintenanceExternalTrafficAllowed(state)) return false;
+  await writeJsonAtomic(incidentPath, {
+    schemaVersion: "scr.host-guardian-incident/v1", occurredAt: new Date().toISOString(),
+    outcome: "maintenance-held", reason: state.kind === "invalid" ? state.reason : "upgrade-owns-recovery",
+    transactionId: state.kind === "held" ? state.owner.transactionId : null,
+  });
+  // Preserve the abandoned control as evidence. The independent scheduled
+  // maintenance worker owns rollback; expiry does not authorize a second shell.
+  return true;
+}
+
 async function main() {
   const updatePreflightObserveOnly = process.env.SCR_UPDATE_PREFLIGHT === "1";
   const { values, restartArgs } = parseArguments(process.argv.slice(2));
@@ -203,6 +234,8 @@ async function main() {
     return;
   }
 
+  if (await maintenanceOwnsRecovery(controlPath, incidentPath)) return;
+
   const now = Date.now();
   const history = await readBoundedJson(historyPath);
   const timestamps = Array.isArray(history?.restartTimestamps)
@@ -239,6 +272,8 @@ async function main() {
     process.exitCode = 0;
     return;
   }
+
+  if (await maintenanceOwnsRecovery(controlPath, incidentPath)) return;
 
   const nextTimestamps = [...timestamps, now];
   await writeJsonAtomic(historyPath, {

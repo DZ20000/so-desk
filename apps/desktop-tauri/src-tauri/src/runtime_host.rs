@@ -33,8 +33,12 @@ const MAX_LINE_BYTES: usize = 1_048_576;
 const MAX_LOG_CHARS: usize = 32_768;
 const CONTROL_METHODS: &[&str] = &[
     "state.get",
+    "model.list",
+    "model.text",
     "runtime.start",
     "runtime.stop",
+    "tool-definitions.update",
+    "maintenance.worker",
     "workspace.choose",
     "project.workspaces.read",
     "project.workspace.choose",
@@ -60,13 +64,26 @@ const CONTROL_METHODS: &[&str] = &[
     "runs.get",
     "runs.cancel",
     "tasks.snapshot",
+    "tasks.organize",
     "tasks.get",
     "tasks.coordination.operator-inbox",
+    "tasks.continuation.read",
+    "tasks.continuation.targets",
+    "tasks.continuation.bind",
+    "tasks.continuation.unbind",
+    "tasks.continuation.retry",
     "tasks.message.user",
+    "tasks.attachments.capabilities",
+    "tasks.attachments.choose",
+    "tasks.attachments.paste",
+    "tasks.attachments.inspect",
+    "tasks.attachments.preview-image",
+    "tasks.message.user.with-attachments",
     "tool.invoke",
     "audit.list",
     "approvals.list",
     "approvals.open",
+    "elevation.cancel",
     "owned-processes.list",
     "cutover.status",
     "cutover.quiesce",
@@ -253,21 +270,8 @@ fn protocol_error(message: impl Into<String>) -> String {
     format!("Runtime Host protocol error: {}", message.into())
 }
 
-fn node_compatible_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path
-}
 
-fn generate_session_secret() -> Result<String, String> {
+pub(crate) fn generate_session_secret() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|error| format!("Could not generate Runtime Host session secret: {error}"))?;
@@ -400,7 +404,7 @@ fn verified_candidate_runtime_script(candidate: &RuntimeHostCandidate) -> Result
     if observed != candidate.runtime_script_sha256 {
         return Err("Runtime candidate bundle failed its expected SHA-256 check.".into());
     }
-    Ok(node_compatible_path(canonical_script))
+    Ok(crate::user_profile::platform_path(canonical_script))
 }
 
 fn write_message(inner: &RuntimeHostInner, message: &Value) -> Result<(), String> {
@@ -636,6 +640,8 @@ fn prompt_response(app: &AppHandle, params: &Value) -> Result<Value, String> {
 
 fn handle_shell_request(inner: Arc<RuntimeHostInner>, id: String, method: String, params: Value) {
     let result = match method.as_str() {
+        "tasks.attachments.choose" => crate::task_attachments::choose(&inner.app, &params),
+        "tasks.attachments.paste" => crate::task_attachments::paste(&inner.app, &params),
         "workspace.choose" => choose_path(&inner.app, false),
         "tunnel.executable.choose" => choose_path(&inner.app, true),
         "secret.protect" => match params.get("value").and_then(Value::as_str) {
@@ -798,16 +804,8 @@ impl RuntimeHost {
     }
 
     fn default_launch_options(app: &AppHandle) -> Result<RuntimeHostLaunchOptions, String> {
-        let explicit_user_data = std::env::var_os("SCR_USER_DATA_PATH")
-            .or_else(|| std::env::var_os("SCR_RESOURCE_BENCHMARK_USER_DATA"));
-        let user_data = match explicit_user_data.as_ref() {
-            Some(path) => PathBuf::from(path),
-            None => app
-                .path()
-                .app_data_dir()
-                .map_err(|error| format!("Could not resolve Tauri app data directory: {error}"))?,
-        };
-        let user_data = node_compatible_path(user_data);
+        let profile = app.state::<crate::user_profile::UserProfile>();
+        let user_data = crate::user_profile::platform_path(profile.path.clone());
 
         #[cfg(debug_assertions)]
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -834,9 +832,9 @@ impl RuntimeHost {
                 resources.join("native/bin/SovereignNativeAgent.exe"),
             )
         };
-        let node_executable = node_compatible_path(node_executable);
-        let runtime_script = node_compatible_path(runtime_script);
-        let native_agent = node_compatible_path(native_agent);
+        let node_executable = crate::user_profile::platform_path(node_executable);
+        let runtime_script = crate::user_profile::platform_path(runtime_script);
+        let native_agent = crate::user_profile::platform_path(native_agent);
 
         if !cfg!(debug_assertions) && !node_executable.is_file() {
             return Err(format!(
@@ -874,9 +872,10 @@ impl RuntimeHost {
             runtime_script,
             runtime_script_sha256,
             native_agent,
-            migrate_legacy_data: explicit_user_data.is_none(),
+            migrate_legacy_data: !profile.explicit,
             publish_registered_connection: launch_environment::registered_connection_owner_eligible(
                 cfg!(debug_assertions),
+                !profile.custom,
                 std::env::vars_os().map(|(name, _)| name),
             ),
         })

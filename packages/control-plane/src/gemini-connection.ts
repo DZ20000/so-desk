@@ -1,3 +1,4 @@
+import { maintenanceMainExternalTrafficAllowed } from "./maintenance-main-intent.js";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import type {
@@ -267,6 +268,10 @@ export class GeminiConnectionManager {
   }
 
   async #startListener(attempt: AbortController): Promise<void> {
+    if (!await maintenanceMainExternalTrafficAllowed(this.#options.userDataPath)) {
+      this.#fail("Independent maintenance owns or blocks the external connection.");
+      return;
+    }
     if (this.#server !== null) return;
     const configuration = this.#settings.configuration;
     const { ownerSubjectEncrypted, introspectionAuthorizationEncrypted } = this.#settings;
@@ -297,6 +302,10 @@ export class GeminiConnectionManager {
       const ownerSubject = decodeGeminiSecret("ownerSubject", owner.value);
       const introspectionAuthorization = decodeGeminiSecret("introspectionAuthorization", authorization.value);
       signal.throwIfAborted();
+      if (!await maintenanceMainExternalTrafficAllowed(this.#options.userDataPath)) {
+        failure = "Independent maintenance owns or blocks the external connection.";
+        throw new Error(failure);
+      }
       failure = errors.discovery;
       const metadata = await loadGeminiAuthorizationServer(configuration.oauthDiscoveryUrl, signal);
       const verifier = createGeminiTokenVerifier({

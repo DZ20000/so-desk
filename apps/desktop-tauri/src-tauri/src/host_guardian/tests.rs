@@ -2,6 +2,7 @@ use super::{spawn_guardian_command, HostGuardian, HostGuardianInner};
 use serde_json::{json, Value};
 use std::{
     env, fs, io,
+    io::Read,
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -171,9 +172,37 @@ fn wait_for_absent(path: &Path, timeout: Duration) {
     panic!("Timed out waiting for removal of {}", path.display());
 }
 
+fn fixture_diagnostics(root: &Path) -> String {
+    let mut diagnostics = String::new();
+    for name in ["fixture-stderr.log", "guardian-stderr.log"] {
+        if let Ok(file) = fs::File::open(root.join(name)) {
+            let mut bytes = Vec::new();
+            let _ = file.take(4096).read_to_end(&mut bytes);
+            diagnostics.push_str(&format!("\n{name}: {}", String::from_utf8_lossy(&bytes)));
+        }
+    }
+    diagnostics
+}
+
 fn wait_for_json(path: &Path, timeout: Duration, predicate: impl Fn(&Value) -> bool) -> Value {
+    wait_for_json_or_exit(path, timeout, None, predicate)
+}
+
+fn wait_for_json_or_exit(
+    path: &Path,
+    timeout: Duration,
+    mut shell: Option<&mut Child>,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if let Some(status) = shell.as_mut().and_then(|child| child.try_wait().unwrap()) {
+            panic!(
+                "Guardian shell fixture exited ({status}) before expected JSON at {}{}",
+                path.display(),
+                fixture_diagnostics(path.parent().unwrap())
+            );
+        }
         if let Ok(bytes) = fs::read(path) {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                 if predicate(&value) {
@@ -183,7 +212,11 @@ fn wait_for_json(path: &Path, timeout: Duration, predicate: impl Fn(&Value) -> b
         }
         thread::sleep(Duration::from_millis(25));
     }
-    panic!("Timed out waiting for expected JSON at {}", path.display());
+    panic!(
+        "Timed out waiting for expected JSON at {}{}",
+        path.display(),
+        fixture_diagnostics(path.parent().unwrap())
+    );
 }
 
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
@@ -222,7 +255,9 @@ fn start_fixture(mode: &str, root: &Path, node_path: &Path, target_script: &Path
         .env(FIXTURE_MARKER_ENV, root.join("restart-marker.json"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(root.join("fixture-stderr.log")).unwrap(),
+        ))
         .spawn()
         .unwrap()
 }
@@ -264,6 +299,10 @@ fn run_restart_fixture() {
     let ready_path = required_fixture_path(FIXTURE_READY_ENV);
     let node_path = required_fixture_path(FIXTURE_NODE_ENV);
     let guardian_script = required_fixture_path(FIXTURE_SCRIPT_ENV);
+    let guardian_stderr = guardian_script
+        .parent()
+        .unwrap()
+        .join("guardian-stderr.log");
     let control_path = required_fixture_path(FIXTURE_CONTROL_ENV);
     let history_path = required_fixture_path(FIXTURE_HISTORY_ENV);
     let incident_path = required_fixture_path(FIXTURE_INCIDENT_ENV);
@@ -313,8 +352,9 @@ fn run_restart_fixture() {
         .arg(marker_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut guardian = spawn_guardian_command(&mut command).expect("Guardian fixture did not start");
+        .stderr(Stdio::from(fs::File::create(guardian_stderr).unwrap()));
+    let mut guardian =
+        spawn_guardian_command(&mut command).expect("Guardian fixture did not start");
     write_json(&ready_path, json!({ "processId": guardian.id() }));
 
     loop {
@@ -379,11 +419,16 @@ fn guardian_consumes_second_restart_after_silent_job_breakaway() {
     }
 
     let root = tempdir().unwrap();
-    let guardian_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("host-guardian.mjs");
-    fs::copy(&guardian_script, root.path().join("host-guardian.mjs")).unwrap();
+    let manifest_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let resources = manifest_directory.parent().unwrap();
+    // The prepared guardian verifies the adjacent helper before starting.
+    // Copy both real resources; never substitute or bypass its integrity gate.
+    for name in ["host-guardian.mjs", "maintenance-owner.mjs"] {
+        let source = resources.join(name);
+        let destination = root.path().join(name);
+        fs::copy(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), fs::read(&source).unwrap());
+    }
     let history_path = root.path().join("restart-history.json");
     let incident_path = root.path().join("last-incident.json");
     let target_script = root.path().join("restart-target.mjs");
@@ -427,16 +472,18 @@ fn guardian_consumes_second_restart_after_silent_job_breakaway() {
             .unwrap();
     job.assign(&shell).unwrap();
     fs::write(root.path().join("go.marker"), b"go").unwrap();
-    let ready = wait_for_json(
+    let ready = wait_for_json_or_exit(
         &root.path().join("ready.json"),
         Duration::from_secs(10),
+        Some(&mut shell),
         |_| true,
     );
     let guardian_process_id = ready["processId"].as_u64().unwrap() as u32;
     let _guardian_cleanup = ExactProcessCleanup(Some(guardian_process_id));
-    let acknowledged = wait_for_json(
+    let acknowledged = wait_for_json_or_exit(
         &root.path().join("control.json"),
         Duration::from_secs(5),
+        Some(&mut shell),
         |value| {
             value
                 .get("guardianObservedRequestId")

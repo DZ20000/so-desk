@@ -150,13 +150,9 @@ describe("Runtime candidate signed cutover boundary", () => {
     expect(supervisor).toContain(
       "Signed Runtime candidate cutover is not enabled.",
     );
-    expect(shell).toContain(
-      "runtime_host_supervisor::cutover_requires_restart(&error)",
-    );
-    expect(shell).toContain(
-      'guardian.prepare_restart("runtime-candidate-authority-unresolved")',
-    );
-    expect(shell).toContain("app.exit(GUARDIAN_RESTART_EXIT_CODE)");
+    expect(shell).toContain("cutover_recovery_pending(&error) || runtime_supervisor.recovery_pending()");
+    expect(shell).toContain("if !startup_recovery_pending");
+    expect(supervisor).toContain("self.require_settled_retirements()?");
     expect(supervisor).toContain("fn commit_after_canary");
     expect(supervisor).toContain(
       "resume-active skipped because promoted candidate shutdown was not confirmed.",
@@ -218,33 +214,41 @@ describe("Runtime candidate signed cutover boundary", () => {
   });
 
   it("surfaces candidate inventory and actions in Diagnostics while restoring or safely abandoning durable authority at startup", async () => {
-    const [view, renderer, shell, owner, manager] = await Promise.all([
-      text("apps/desktop/src/renderer/view-settings.ts"),
-      text("apps/desktop/src/renderer/main.ts"),
+    const [view, renderer, model, shell, owner, manager] = await Promise.all([
+      text("apps/desktop/src/renderer/features/settings/diagnostics.tsx"),
+      text("apps/desktop/src/renderer/features/settings/updates.tsx"),
+      text("apps/desktop/src/renderer/features/settings/model.ts"),
       text("apps/desktop-tauri/src-tauri/src/lib.rs"),
       text("apps/desktop-tauri/src-tauri/src/runtime_candidate_owner.rs"),
       text("apps/desktop-tauri/src-tauri/src/runtime_candidate_update.rs"),
     ]);
 
-    for (const id of [
-      "runtime-candidate-meta",
-      "runtime-candidate-refresh",
-      "runtime-candidate-active",
-      "runtime-candidate-trust",
-      "runtime-candidate-release",
-      "runtime-candidate-install",
-      "runtime-candidate-activate",
-      "runtime-candidate-detail",
-    ]) {
-      expect(view).toContain(`id="${id}"`);
-    }
-    expect(renderer).toContain("renderRuntimeCandidateUpdateStatus(");
-    expect(renderer).toContain("refreshRuntimeCandidateUpdateStatus(");
-    expect(renderer).toContain("installSelectedRuntimeCandidate(");
-    expect(renderer).toContain("activateSelectedRuntimeCandidate(");
-    expect(renderer).toMatch(
-      /refreshRendererUpdateStatus\(\)[\s\S]*refreshRuntimeCandidateUpdateStatus\(\)[\s\S]*refreshRuntimeRollingStatus\(\)/u,
+    // Preserve the public Diagnostics capability, without coupling to retired DOM IDs/main.ts.
+    expect(view).toContain("<RuntimeUpdates active={active}");
+    const runtimeUi = renderer.slice(renderer.indexOf("export function RuntimeUpdates("));
+    expect(runtimeUi).toContain("desktopApi().getRuntimeCandidateUpdateStatus()");
+    expect(runtimeUi).toContain("desktopApi().getRuntimeRollingStatus()");
+    expect(runtimeUi.match(/enabled:\s*active && expanded/gu)).toHaveLength(2);
+    expect(runtimeUi).toContain("query.data.activeReleaseId");
+    expect(runtimeUi).toContain("query.data.trustedKeyCount");
+    expect(runtimeUi).toContain("!query.data.enabled");
+    expect(runtimeUi).toContain("query.data.lastFailure");
+    expect(runtimeUi).toContain("runtimeCandidateIds(query.data)");
+    expect(runtimeUi).toContain("<Select");
+    expect(runtimeUi).toContain("options={ids.map");
+    expect(runtimeUi).toContain("action.locked || query.data.busy");
+    expect(runtimeUi).toContain("action.locked || !allowed.install");
+    expect(runtimeUi).toContain("isDisabled={!allowed.activate}");
+    // Availability is re-read at the action boundary, even if a previously shown button was enabled.
+    expect(runtimeUi).toMatch(
+      /await api\.getRuntimeCandidateUpdateStatus\(\)[\s\S]*runtimeActions\(fresh, release\)\[operation\][\s\S]*api\.installRuntimeCandidateUpdate\(release\)/u,
     );
+    expect(runtimeUi).toContain("api.activateRuntimeCandidateUpdate(release)");
+    expect(runtimeUi).toContain("await refresh()");
+    expect(runtimeUi).not.toMatch(/<(?:TextField|TextArea|input|textarea)\b/u);
+    expect(model).toContain("...status.inboxReleaseIds, ...status.installedReleaseIds");
+    expect(model).toContain("status.enabled && !status.busy");
+    expect(model).toContain("installed && status.activeReleaseId !== releaseId");
 
     expect(shell).toContain("restore_active_runtime_candidate(");
     expect(owner).toContain("manager.active_verified_release(&transition)");

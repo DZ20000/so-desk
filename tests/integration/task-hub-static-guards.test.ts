@@ -8,22 +8,226 @@ function source(...parts: string[]): string {
   return readFileSync(resolve(process.cwd(), ...parts), "utf8");
 }
 
-describe("task and Agent hub static security guards", () => {
-  it("renders untrusted task and message content through DOM text sinks only", () => {
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    expect(controller).toContain("textContent");
-    expect(controller).not.toMatch(/\.(?:innerHTML|outerHTML)\s*=/u);
-    expect(controller).not.toContain("insertAdjacentHTML");
-    expect(controller).not.toMatch(/\beval\s*\(/u);
-    expect(controller).not.toContain("new Function");
-  });
+function syntaxNodes<T extends ts.Node>(
+  root: ts.Node,
+  predicate: (node: ts.Node) => node is T,
+): T[] {
+  const matches: T[] = [];
+  const visit = (node: ts.Node): void => {
+    if (predicate(node)) matches.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return matches;
+}
 
+
+const projectionModules = [
+  "task-registry.ts",
+  "task-registry-projection.ts",
+  "task-executions.ts",
+  "task-latest-report.ts",
+  "task-coordination-store-core.ts",
+  "task-session-leases.ts",
+] as const;
+
+function registrySqlSources(): Record<string, string> {
+  return Object.fromEntries(
+    projectionModules.map((name) => [
+      name,
+      source("packages", "control-plane", "src", name),
+    ]),
+  );
+}
+
+type StaticValue = string | number | boolean;
+type SqlScope = {
+  readonly file: ts.SourceFile;
+  readonly values: ReadonlyMap<string, StaticValue>;
+};
+
+// Resolve actual imports, constants and helper bodies without executing source.
+// Unknown syntax or runtime values fail closed, including inside leaf helpers.
+function assertParameterizedRegistry(sources: Readonly<Record<string, string>>): number {
+  const modules = new Map(
+    Object.entries(sources).map(([name, content]) => [
+      name,
+      ts.createSourceFile(name, content, ts.ScriptTarget.Latest, true),
+    ]),
+  );
+  const active = new Set<ts.Node>();
+  function unsafe(node: ts.Node): never {
+    throw new Error("Non-static SQL construction: " + node.getText().slice(0, 160));
+  }
+  const binding = (
+    name: string,
+    file: ts.SourceFile,
+  ): { node: ts.VariableDeclaration | ts.FunctionDeclaration; file: ts.SourceFile } => {
+    for (const statement of file.statements) {
+      if (ts.isFunctionDeclaration(statement) && statement.name?.text === name) {
+        return { node: statement, file };
+      }
+      if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
+            if (!(statement.declarationList.flags & ts.NodeFlags.Const)) unsafe(declaration);
+            return { node: declaration, file };
+          }
+        }
+      }
+      if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
+        const imports = statement.importClause?.namedBindings;
+        if (!imports || !ts.isNamedImports(imports)) continue;
+        const imported = imports.elements.find((item) => item.name.text === name);
+        if (!imported) continue;
+        const moduleName = statement.moduleSpecifier.text;
+        const target = moduleName.startsWith("./")
+          ? modules.get(moduleName.slice(2).replace(/\.js$/u, ".ts"))
+          : undefined;
+        if (!target) unsafe(statement);
+        return binding(imported.propertyName?.text ?? imported.name.text, target);
+      }
+    }
+    throw new Error("Non-static SQL binding: " + name);
+  };
+  const evaluate = (expression: ts.Expression, scope: SqlScope): StaticValue => {
+    if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression)) {
+      return expression.text;
+    }
+    if (ts.isNumericLiteral(expression)) return Number(expression.text);
+    if (ts.isParenthesizedExpression(expression)) return evaluate(expression.expression, scope);
+    if (ts.isTemplateExpression(expression)) {
+      return expression.head.text + expression.templateSpans.map(
+        (span) => String(evaluate(span.expression, scope)) + span.literal.text,
+      ).join("");
+    }
+    if (ts.isIdentifier(expression)) {
+      if (scope.values.has(expression.text)) return scope.values.get(expression.text)!;
+      const resolved = binding(expression.text, scope.file);
+      if (!ts.isVariableDeclaration(resolved.node) || !resolved.node.initializer) unsafe(expression);
+      if (active.has(resolved.node)) unsafe(expression);
+      active.add(resolved.node);
+      try {
+        return evaluate(resolved.node.initializer, { file: resolved.file, values: new Map() });
+      } finally {
+        active.delete(resolved.node);
+      }
+    }
+    if (ts.isBinaryExpression(expression)) {
+      const left = evaluate(expression.left, scope);
+      const right = evaluate(expression.right, scope);
+      if (expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        if (typeof left === "number" && typeof right === "number") return left + right;
+        if (typeof left === "string" || typeof right === "string") return String(left) + String(right);
+      }
+      if (expression.operatorToken.kind === ts.SyntaxKind.GreaterThanToken &&
+          typeof left === "number" && typeof right === "number") return left > right;
+      unsafe(expression);
+    }
+    if (ts.isPropertyAccessExpression(expression) && expression.name.text === "length") {
+      const value = evaluate(expression.expression, scope);
+      if (typeof value === "string") return value.length;
+      unsafe(expression);
+    }
+    if (ts.isConditionalExpression(expression)) {
+      const condition = evaluate(expression.condition, scope);
+      if (typeof condition !== "boolean") unsafe(expression.condition);
+      return evaluate(condition ? expression.whenTrue : expression.whenFalse, scope);
+    }
+    if (ts.isPrefixUnaryExpression(expression) &&
+        expression.operator === ts.SyntaxKind.ExclamationToken) {
+      return !evaluate(expression.operand, scope);
+    }
+    if (ts.isCallExpression(expression)) {
+      const callee = expression.expression;
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "test" &&
+          ts.isRegularExpressionLiteral(callee.expression) && expression.arguments.length === 1) {
+        const value = evaluate(expression.arguments[0]!, scope);
+        if (typeof value !== "string") unsafe(expression);
+        const literal = callee.expression.text;
+        const end = literal.lastIndexOf("/");
+        return new RegExp(literal.slice(1, end), literal.slice(end + 1)).test(value);
+      }
+      if (!ts.isIdentifier(callee)) unsafe(expression);
+      const resolved = binding(callee.text, scope.file);
+      if (!ts.isFunctionDeclaration(resolved.node) || !resolved.node.body) unsafe(expression);
+      const declaration = resolved.node;
+      if (active.has(declaration) || expression.arguments.length > declaration.parameters.length) unsafe(expression);
+      const values = new Map<string, StaticValue>();
+      declaration.parameters.forEach((parameter, index) => {
+        if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) unsafe(parameter);
+        const argument = expression.arguments[index];
+        if (!argument && !parameter.initializer) unsafe(parameter);
+        values.set(parameter.name.text, argument
+          ? evaluate(argument, scope)
+          : evaluate(parameter.initializer!, { file: resolved.file, values }));
+      });
+      active.add(declaration);
+      try {
+        const value = statements(declaration.body!.statements, { file: resolved.file, values });
+        if (typeof value !== "string") unsafe(expression);
+        return value;
+      } finally {
+        active.delete(declaration);
+      }
+    }
+    return unsafe(expression);
+  };
+  const statements = (nodes: readonly ts.Statement[], scope: SqlScope): StaticValue | undefined => {
+    const values = new Map(scope.values);
+    const current = { file: scope.file, values };
+    for (const node of nodes) {
+      if (ts.isVariableStatement(node) && node.declarationList.flags & ts.NodeFlags.Const) {
+        for (const declaration of node.declarationList.declarations) {
+          if (!ts.isIdentifier(declaration.name) || !declaration.initializer) unsafe(declaration);
+          values.set(declaration.name.text, evaluate(declaration.initializer, current));
+        }
+      } else if (ts.isReturnStatement(node) && node.expression) {
+        return evaluate(node.expression, current);
+      } else if (ts.isIfStatement(node)) {
+        const condition = evaluate(node.expression, current);
+        if (typeof condition !== "boolean") unsafe(node.expression);
+        const branch = condition ? node.thenStatement : node.elseStatement;
+        if (branch) {
+          const value = statements(ts.isBlock(branch) ? branch.statements : [branch], current);
+          if (value !== undefined) return value;
+        }
+      } else {
+        unsafe(node);
+      }
+    }
+    return undefined;
+  };
+  const registry = modules.get("task-registry.ts");
+  if (!registry) throw new Error("Missing registry SQL source");
+  let count = 0;
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "prepare") {
+      if (node.arguments.length !== 1) unsafe(node);
+      const sql = node.arguments[0]!;
+      if (ts.isTemplateExpression(sql)) {
+        for (const span of sql.templateSpans) {
+          const call = span.expression;
+          if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) ||
+              call.expression.text !== "taskRegistryProjection" || call.arguments.length !== 1 ||
+              !ts.isStringLiteral(call.arguments[0]!) || call.arguments[0]!.text !== "t") unsafe(call);
+        }
+      } else if (!ts.isStringLiteral(sql) && !ts.isNoSubstitutionTemplateLiteral(sql)) {
+        unsafe(sql);
+      }
+      evaluate(sql, { file: registry, values: new Map() });
+      count += 1;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(registry);
+  return count;
+}
+
+// Renderer behavior is exercised through the actual V2 React components and
+// isolated native acceptance. These guards retain protocol and trust boundaries.
+describe("task and Agent hub protocol security guards", () => {
   it("keeps every task-registry SQL statement parameterized", () => {
     const registry = source(
       "packages",
@@ -31,43 +235,9 @@ describe("task and Agent hub static security guards", () => {
       "src",
       "task-registry.ts",
     );
-    const parsed = ts.createSourceFile(
-      "task-registry.ts",
-      registry,
-      ts.ScriptTarget.Latest,
-      true,
-    );
-    const statements: ts.Expression[] = [];
-    const visit = (node: ts.Node): void => {
-      if (
-        ts.isCallExpression(node) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "prepare"
-      ) {
-        expect(node.arguments).toHaveLength(1);
-        statements.push(node.arguments[0]!);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(parsed);
-    expect(statements.length).toBeGreaterThan(10);
-    for (const statement of statements) {
-      if (ts.isTemplateExpression(statement)) {
-        // Only the fixed owner-lease projection may generate SQL syntax.
-        // Task/session identifiers remain bound parameters, never interpolation.
-        for (const span of statement.templateSpans) {
-          expect([
-            'taskSessionLeaseProjection("t")',
-            'taskCoordinationPendingProjection("t")',
-          ]).toContain(span.expression.getText(parsed));
-        }
-      } else {
-        expect(
-          ts.isStringLiteral(statement) ||
-            ts.isNoSubstitutionTemplateLiteral(statement),
-        ).toBe(true);
-      }
-    }
+    // Each inserted projection must be statically constructed all the way down
+    // to its leaf helpers; runtime task/session/message values remain bound.
+    expect(assertParameterizedRegistry(registrySqlSources())).toBeGreaterThan(10);
     expect(registry).toContain('createHash("sha256")');
     expect(registry).toContain("#assertPrincipalCanMutate");
     expect(registry).toContain("taskForPrincipalWorkspace");
@@ -76,7 +246,27 @@ describe("task and Agent hub static security guards", () => {
       source("packages", "control-plane", "src", "task-registry-model.ts"),
     ).toContain("realpathSync");
     expect(registry).toContain("MAX_TOTAL_TASKS");
-    expect(registry).toContain("MAX_TOTAL_MESSAGES");
+  });
+
+
+  it.each([
+    ["dynamic registry alias", "task-registry.ts",
+      'taskRegistryProjection("t")', "taskRegistryProjection(taskId)"],
+    ["shared projection runtime value", "task-registry-projection.ts",
+      "const latestReport = taskLatestReportProjection(taskAlias);", "const latestReport = taskId;"],
+    ["leaf preview runtime content", "task-latest-report.ts",
+      "TASK_LATEST_REPORT_PREVIEW_LIMIT + 1", "request.content"],
+    ["coordination runtime timestamp", "task-coordination-store-core.ts",
+      'const now = "?";', "const now = currentTimestamp;"],
+    ["lease mutable constant", "task-session-leases.ts",
+      "export const TASK_SESSION_LEASE_TABLE =", "export let TASK_SESSION_LEASE_TABLE ="],
+    ["unreviewed imported projection", "task-registry-projection.ts",
+      '"./task-latest-report.js"', '"./unreviewed-projection.js"'],
+  ])("rejects %s in the SQL projection dependency graph", (_label, name, before, after) => {
+    const sources = registrySqlSources();
+    expect(sources[name!]).toContain(before!);
+    sources[name!] = sources[name!]!.replaceAll(before!, after!);
+    expect(() => assertParameterizedRegistry(sources)).toThrow(/Non-static SQL/u);
   });
 
   it("does not let a remote Agent forge local system conversation messages", () => {
@@ -107,9 +297,39 @@ describe("task and Agent hub static security guards", () => {
       expect(contents, parts.join("/")).toContain("getTaskCoordinationInbox");
       expect(contents, parts.join("/")).toContain("sendTaskUserMessage");
     }
-    expect(source("apps", "desktop", "src", "main.ts")).toContain(
-      "registerTaskIpc(controller, assertTrustedSender)",
-    );
+    const main = ts.createSourceFile("main.ts", source("apps", "desktop", "src", "main.ts"), ts.ScriptTarget.Latest, true);
+    const registrations = syntaxNodes(main, ts.isCallExpression).filter(node => node.expression.getText() === "registerTaskIpc");
+    expect(registrations).toHaveLength(1);
+    expect(registrations[0]!.arguments.map(node => node.getText().replace(/\s/gu, ""))).toEqual([
+      "controller", "event=>{taskWindows.context(event);}",
+      "(event,taskId,action)=>taskWindows.withAttachmentSender(event,taskId,action)",
+      "(event,taskId)=>taskWindows.assertTaskSender(event,taskId)",
+    ]);
+    const windows = ts.createSourceFile("electron-task-windows.ts",
+      source("apps", "desktop", "src", "electron-task-windows.ts"), ts.ScriptTarget.Latest, true);
+    const methods = syntaxNodes(windows, ts.isMethodDeclaration);
+    const trusted = methods.find(node => node.name.getText() === "context")!.body!.getText().replace(/\s/gu, "");
+    expect(trusted).toContain("constwindow=BrowserWindow.fromWebContents(event.sender);");
+    expect(trusted).toContain("if(window===null||window.isDestroyed()||event.senderFrame!==event.sender.mainFrame||event.senderFrame.url!==this.options.rendererUrl)thrownewError(");
+    expect(trusted).toContain('if(window===this.options.mainWindow())return{kind:"main"};');
+    expect(trusted).toContain('if(entry.window===window)return{kind:"task",taskId:entry.taskId};');
+    expect(trusted).toContain('thrownewError("TheTaskwindowisnotregistered.");');
+    const scope = methods.find(node => node.name.getText() === "assertTaskSender")!.body!.getText().replace(/\s/gu, "");
+    expect(scope).toContain("constcontext=this.context(event);");
+    expect(scope).toContain('if(context.kind==="task"&&taskId!==null&&taskId!==context.taskId){thrownewError(');
+    const ipc = ts.createSourceFile("task-ipc.ts", source("apps", "desktop", "src", "task-ipc.ts"), ts.ScriptTarget.Latest, true);
+    const handles = syntaxNodes(ipc, ts.isCallExpression).filter(node => node.expression.getText() === "ipcMain.handle");
+    const expectedScopes = ["null", "selected", "selected", "taskId(id)", "taskId(input.taskId)", undefined, undefined, "taskId(id)", "taskId(id)", "taskId(id)"];
+    expect(handles).toHaveLength(expectedScopes.length);
+    handles.forEach((handle, index) => {
+      const callback = handle.arguments[1]!;
+      if (!ts.isArrowFunction(callback) || !ts.isBlock(callback.body)) throw new Error("Missing Task IPC handler");
+      expect(callback.body.statements[0]?.getText()).toBe("assertTrustedSender(event);");
+      const guard = syntaxNodes(callback.body, ts.isCallExpression).find(node => node.expression.getText() === "assertTaskScope");
+      expect(guard?.arguments.map(node => node.getText())).toEqual(["event", ...(expectedScopes[index] === undefined ? [] : [expectedScopes[index]])]);
+      const operation = syntaxNodes(callback.body, ts.isCallExpression).find(node => node.expression.getText().startsWith("controller"));
+      expect(guard!.getStart()).toBeLessThan(operation!.getStart());
+    });
 
     const protocolFiles = [
       ["packages", "control-plane-contract", "src", "protocol.ts"],
@@ -127,60 +347,6 @@ describe("task and Agent hub static security guards", () => {
       );
       expect(contents, parts.join("/")).toContain("tasks.message.user");
     }
-  });
-
-  it("keeps operator coordination visible and separate from Task conversation receipts", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const coordination = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-coordination-inbox.ts",
-    );
-    expect(view).toContain('id="task-coordination-list"');
-    expect(view).toContain('id="task-message-list"');
-    expect(view).toContain("Separate from Task conversation");
-    expect(controller).toContain("this.#coordinationInbox?.refresh(taskId)");
-    expect(controller).toContain("task.coordinationPendingCount");
-    expect(controller).toContain(
-      "coordinationPendingCount: task.coordinationPendingCount",
-    );
-    expect(coordination).toContain("getTaskCoordinationInbox");
-    expect(coordination).toContain("replaceChildren");
-    expect(coordination).toContain("textContent");
-    expect(coordination).not.toContain("tasks.coordination.acknowledge");
-    expect(coordination).not.toContain("sendTaskUserMessage");
-    expect(coordination).not.toMatch(/\.(?:innerHTML|outerHTML)\s*=/u);
-  });
-
-  it("runs visual validation with an isolated, disposable Electron profile", () => {
-    const runner = source(
-      "apps",
-      "desktop",
-      "scripts",
-      "run-electron-visual.mjs",
-    );
-    const harness = source("apps", "desktop", "src", "visual-test.ts");
-    const workspace = source("apps", "desktop", "scripts", "visual-workspace.mjs");
-    expect(runner).toContain("createVisualWorkspace");
-    expect(runner).toContain("removeVisualProfile");
-    expect(workspace).toContain("mkdtempSync");
-    expect(workspace).toContain("validateVisualWorkspace");
-    expect(workspace).toContain('relative(outputRoot, userDataRoot) !== "user-data"');
-    expect(workspace).toContain('marker.runId !== runId');
-    expect(runner).toContain("SCR_VISUAL_USER_DATA");
-    expect(runner).toContain("shell: false");
-    expect(workspace).toContain("maxRetries: 8");
-    expect(harness).toContain("USER_DATA_ROOT");
-    expect(harness).toContain('app.setPath("userData", USER_DATA_ROOT)');
   });
 
   it("keeps the Tauri Runtime Host control whitelist synchronized with the shared protocol", () => {
@@ -209,413 +375,10 @@ describe("task and Agent hub static security guards", () => {
       [...(block ?? "").matchAll(/"(?<method>[a-z0-9.-]+)"/gu)]
         .map((match) => match.groups?.method)
         .filter((method): method is string => method !== undefined);
-    expect(methods(rustBlock)).toEqual(methods(protocolBlock));
+    expect(methods(rustBlock).sort()).toEqual(methods(protocolBlock).sort());
   });
 
-  it("keeps task filters single-layer and distinguishes inferred activity from bound Agents", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const styles = source("apps", "desktop", "src", "renderer", "v2.css");
-    const progressModel = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-progress-model.ts",
-    );
-    expect(view).toContain('id="task-hub-progress-advisory"');
-    expect(view).toContain('id="task-hub-progress-advisory-detail"');
-    expect(view).toContain('id="task-board-current-count"');
-    expect(view).toContain('id="task-board-activity-count"');
-    expect(view).not.toContain('id="task-hub-active-count"');
-    expect(view).toContain('id="task-detail-progress-note"');
-    expect(view).toContain('placeholder="Search this queue"');
-    expect(view).not.toContain('placeholder="Project, task, step or Agent"');
-    expect(progressModel).toContain(
-      "Live activity · structured progress not reported",
-    );
-    expect(controller).toContain("Activity detected · no task Agent");
-    expect(source("apps", "desktop", "src", "renderer", "task-conversation-delivery.ts")).toContain("No task Agent assigned · stored locally");
-    expect(controller).toContain("Unassigned · inferred from tool activity");
-    expect(controller).toContain("isInferredTask(task)");
-    expect(controller).toContain("taskHasLiveAgent");
-    expect(controller).toContain("preserveSourceText");
-    expect(controller).toContain('setAttribute("data-no-i18n", "")');
-    expect(controller).toContain("is-indeterminate");
-    const focusRule = styles.match(/:focus-visible\s*\{[^}]+\}/u)?.[0];
-    expect(focusRule).toContain("outline: 2px solid var(--color-focus)");
-    const workbenchRule = styles.match(/\.v2-tasks\s*\{[^}]+\}/u)?.[0];
-    expect(workbenchRule).toContain("var(--task-list-width");
-    expect(workbenchRule).toContain("minmax(0, 1fr)");
-    const logRule = styles.match(/\.task-message-list[^{}]*\{[^}]+\}/u)?.[0];
-    expect(logRule).toContain("min-height: 0");
-    expect(logRule).toContain("overflow: auto");
-    expect(controller).toContain('button.classList.toggle("task-source-inferred", isInferredTask(task))');
-    expect(controller).toContain("userDelivery: userMessageDeliveryLabel");
-    expect(controller).toContain("acknowledgedAt");
-    expect(controller).toContain("Waiting for Agent");
-    expect(source("apps", "desktop", "src", "renderer", "task-conversation-delivery.ts")).toContain("Delivered to Agent");
-    expect(controller).toContain("next tool result");
-    expect(styles).toContain(".task-message-delivery-acknowledged");
-    const messageRows = source("apps", "desktop", "src", "renderer", "task-message-list.ts");
-    expect(messageRows).toContain("task-message-delivery-" + "${delivery.tone}");
-    expect(controller).toContain('tone: "pending"');
-    expect(controller).toContain('tone: "acknowledged"');
-  });
-
-  it("reconciles task step rows by identity instead of replacing the detail list", () => {
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const stepList = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-step-list.ts",
-    );
-    expect(controller).toContain("reconcileTaskStepList({");
-    expect(stepList).toContain("data-step-id");
-    expect(stepList).toContain("container.insertBefore(row, cursor)");
-    expect(stepList).toContain("if (row === cursor)");
-    expect(stepList).not.toContain("container.replaceChildren()");
-  });
-
-  it("keeps the task conversation log keyboard reachable and reconciles messages by identity", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const messageList = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-message-list.ts",
-    );
-    const logTag = view.match(/<div id="task-message-list"[^>]+>/u)?.[0];
-    expect(logTag).toBeDefined();
-    expect(logTag).toContain('role="log"');
-    expect(logTag).toContain('tabindex="0"');
-    expect(logTag).toContain('aria-relevant="additions text"');
-    expect(logTag).toContain('aria-atomic="false"');
-    expect(logTag).toContain('aria-labelledby="task-conversation-title"');
-    expect(view).toContain('role="group" aria-label="Task filters"');
-    expect(view).toContain(
-      'role="status" aria-live="polite" aria-atomic="true"',
-    );
-    expect(controller).toContain("reconcileTaskMessageList");
-    expect(messageList).toContain("dataset.messageId");
-    expect(messageList).toContain("container.insertBefore(row, cursor)");
-    expect(messageList).toContain("sourceText");
-    expect(messageList).not.toContain("replaceChildren");
-    expect(messageList).not.toMatch(/\.(?:innerHTML|outerHTML)\s*=/u);
-  });
-
-  it("restores the task list and focus target when a revealed detail request fails", () => {
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const loadDetail = controller.match(
-      /async #loadDetail\([\s\S]*?\n  #storeCurrentDraft\(/u,
-    )?.[0];
-    expect(loadDetail).toBeDefined();
-    expect(loadDetail).toContain("if (reveal) this.showProjects();");
-    expect(controller).toContain("this.#pendingListFocusTaskId = focusTaskId");
-    expect(controller).toContain(
-      "setTimeout(() => this.#restoreListFocus(), 0)",
-    );
-  });
-
-  it("provides bounded manual refresh feedback and roving queue focus", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const refreshFeedback = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-refresh-feedback.ts",
-    );
-    const laneControls = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-lane-controls.ts",
-    );
-    const toolbarTag = view.match(/<div id="task-board-lanes"[^>]+>/u)?.[0];
-    expect(toolbarTag).toBeDefined();
-    expect(toolbarTag).toContain('role="toolbar"');
-    expect(toolbarTag).toContain('aria-orientation="horizontal"');
-    const laneTags = [
-      ...view.matchAll(/<button id="task-board-lane-[^"]+"[^>]+>/gu),
-    ].map((match) => match[0] ?? "");
-    expect(laneTags).toHaveLength(5);
-    expect(
-      laneTags.every((tag) =>
-        tag.includes('aria-controls="task-project-grid"'),
-      ),
-    ).toBe(true);
-    expect(laneTags.filter((tag) => tag.includes('tabindex="0"'))).toHaveLength(
-      1,
-    );
-    expect(
-      laneTags.filter((tag) => tag.includes('tabindex="-1"')),
-    ).toHaveLength(4);
-    expect(view).toContain('id="task-hub-refresh-status"');
-    expect(view).toContain(
-      'aria-describedby="task-board-sync-state task-hub-refresh-status"',
-    );
-    expect(controller).toContain('void this.refresh("manual")');
-    expect(laneControls).toContain("button.tabIndex = selected ? 0 : -1");
-    expect(controller).toContain("this.#refreshFeedback?.begin()");
-    expect(controller).toContain("this.#refreshFeedback?.succeed");
-    expect(controller).toContain("this.#refreshFeedback?.manualFail");
-    expect(controller).toContain("this.#refreshFeedback?.backgroundFail");
-    expect(controller).toContain("taskRefreshFailureDisposition(");
-    expect(controller).toContain(
-      "taskDetailFailureDisposition(refreshOrigin, reveal)",
-    );
-    expect(controller).toContain("await this.refresh().catch(() => undefined)");
-    expect(refreshFeedback).toContain('setAttribute("aria-busy", "true")');
-    expect(refreshFeedback).toContain("Existing task data was not replaced");
-  });
-
-  it("routes refresh failures without background polling toast noise", () => {
-    const main = source("apps", "desktop", "src", "renderer", "main.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const policy = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-refresh-failure-policy.ts",
-    );
-    expect(main).toContain("tasksController.refresh().catch(() => undefined)");
-    const parsed = ts.createSourceFile("renderer-main.ts", main, ts.ScriptTarget.Latest, true);
-    let awaitedTogether = false;
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && ts.isAwaitExpression(node.parent) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          node.expression.expression.getText(parsed) === "Promise" && node.expression.name.text === "all") {
-        const argument = node.arguments[0];
-        if (argument !== undefined && ts.isArrayLiteralExpression(argument)) {
-          const refreshes = new Set(argument.elements.filter(ts.isCallExpression)
-            .filter((call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "refresh")
-            .map((call) => (call.expression as ts.PropertyAccessExpression).expression.getText(parsed)));
-          awaitedTogether ||= refreshes.has("runsController") && refreshes.has("tasksController");
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(parsed);
-    expect(awaitedTogether).toBe(true);
-    expect(controller).toContain(
-      'void this.refresh("manual").catch(() => undefined)',
-    );
-    expect(controller).toContain("taskRefreshFailureDisposition(");
-    expect(controller).toContain(
-      "taskDetailFailureDisposition(refreshOrigin, reveal)",
-    );
-    expect(controller).toContain("await this.refresh().catch(() => undefined)");
-    expect(policy).toContain('notify: manualRequested || origin === "manual"');
-    expect(policy).toContain("propagate: true");
-  });
-
-  it("keeps one task card in the Tab order and exposes explicit filter clearing", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const cardNavigation = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-card-navigation.ts",
-    );
-    const filterControls = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-filter-controls.ts",
-    );
-    expect(view).toContain('id="task-hub-clear-filters"');
-    expect(view).toContain('aria-keyshortcuts="Escape"');
-    expect(view).toContain('role="group" aria-label="Task list"');
-    expect(view).toContain(
-      'aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home End Enter"',
-    );
-    expect(controller).toContain("new TaskFilterControls");
-    expect(controller).toContain("new TaskCardNavigation");
-    expect(controller).toContain("button.tabIndex = -1");
-    expect(controller).toContain("this.#cardNavigation?.sync(focusedTaskId)");
-    expect(controller).toContain("this.#cardNavigation?.focus(taskId, true)");
-    expect(cardNavigation).toContain('addEventListener("keydown"');
-    expect(cardNavigation).toContain("taskCardNavigationIndex");
-    expect(cardNavigation).toContain("scrollIntoView");
-    expect(filterControls).toContain('event.key !== "Escape"');
-    expect(filterControls).toContain('this.#categorySelect.value = "all"');
-    expect(filterControls).toContain("this.#clearButton.disabled");
-    expect(filterControls).not.toContain(".focus(");
-    expect(controller).toContain("if (this.#pendingListFocusTaskId !== null)");
-  });
-
-  it("hides stale task detail while a newly selected task is loading", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const loading = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-detail-loading.ts",
-    );
-    const styles = source("apps", "desktop", "src", "renderer", "v2.css");
-    expect(view).toContain('id="task-detail-loading"');
-    expect(view).toContain('id="task-detail-loading-label"');
-    expect(view).toContain('id="task-detail-freshness"');
-    expect(view).toContain(">Snapshot unavailable</small>");
-    expect(view).toContain('id="task-detail-heading"');
-    expect(view).toContain('id="task-detail-heading-state"');
-    expect(view).toContain('id="task-detail-layout"');
-    expect(controller).toContain('setTaskDetailLoading(document, "loading")');
-    expect(controller).toContain('setTaskDetailLoading(document, "ready")');
-    expect(controller).toContain(
-      'setTaskDetailLoading(document, "unavailable")',
-    );
-    expect(loading).toContain('pane.setAttribute("aria-busy", "true")');
-    expect(loading).toContain('"task-detail-loading-label"');
-    expect(loading).toContain(
-      'pane.setAttribute("aria-describedby", "task-detail-freshness")',
-    );
-    expect(loading).toContain("freshness.hidden = !unavailable");
-    expect(loading).toContain("requiredElement(document, id).hidden = loading");
-    const hiddenBlock = styles
-      .match(/\[hidden\][^{]*\{[^}]*\}/gu)
-      ?.find((block) => block.includes("display: none !important"));
-    expect(hiddenBlock).toBeDefined();
-    expect(hiddenBlock).toContain("display: none !important");
-  });
-
-  it("validates task detail identity before rendering or accepting a sent message", () => {
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const integrity = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-detail-integrity.ts",
-    );
-    expect(
-      controller.match(/assertTaskDetailIntegrity\(taskId, detail\)/gu),
-    ).toHaveLength(2);
-    expect(integrity).toContain("detail.task.id !== requestedTaskId");
-    expect(integrity).toContain("message.taskId !== requestedTaskId");
-    expect(integrity).toContain("message.sequence <= previousSequence");
-    expect(integrity).toContain("detail.messagesTruncated !==");
-    expect(integrity).toContain(
-      "detail.oldestMessageSequence !== expectedOldest",
-    );
-    expect(integrity).toContain(
-      "detail.newestMessageSequence !== expectedNewest",
-    );
-    expect(integrity).not.toMatch(/\.(?:innerHTML|outerHTML)\s*=/u);
-  });
-
-  it("keeps task message submission bounded, composition-safe and draft-preserving", () => {
-    const view = source("apps", "desktop", "src", "renderer", "view-tasks.ts");
-    const controller = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "tasks-controller.ts",
-    );
-    const composer = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "task-message-composer.ts",
-    );
-    expect(view).toContain('maxlength="8000"');
-    expect(view).toContain('aria-keyshortcuts="Enter Control+Enter Meta+Enter"');
-    expect(view).toContain('id="task-message-submit-status"');
-    expect(controller).toContain("taskMessageContent(input.value)");
-    expect(controller).toContain("isTaskMessageSubmitShortcut(event)");
-    expect(controller).toContain(
-      "this.#messageSendFeedback?.begin(focusTarget)",
-    );
-    expect(controller).toContain("this.#messageSendFeedback?.fail(");
-    expect(composer).toContain("TASK_MESSAGE_MAX_LENGTH = 8_000");
-    expect(composer).toContain("!event.isComposing");
-    expect(composer).toContain("this.#input.disabled = true");
-    expect(composer).toContain("Message not sent. Draft preserved.");
-    expect(composer).toContain("Delivery uncertain. Draft preserved.");
-    expect(controller).toContain("isTaskDetailIntegrityError(error)");
-    expect(controller).toContain(
-      "this.#messageSendFeedback?.fail(taskStillOpen, deliveryUncertain)",
-    );
-    expect(controller).toContain(
-      'setTaskDetailLoading(document, "unavailable")',
-    );
-    expect(controller).toContain(
-      "Message may have been saved, but the returned snapshot failed integrity checks.",
-    );
-    expect(composer).toContain('focusTarget === "button"');
-    expect(composer).not.toMatch(/\.(?:innerHTML|outerHTML)\s*=/u);
-  });
-
-  it("surfaces pending panel messages through a principal-scoped MCP inbox", () => {
+  it("separates explicit principal inbox reads from session-scoped automatic delivery", () => {
     const tools = source("packages", "control-plane", "src", "task-tools.ts");
     const registry = source(
       "packages",
@@ -633,17 +396,124 @@ describe("task and Agent hub static security guards", () => {
     expect(tools).toContain('name: "tasks.inbox"');
     expect(tools).toContain("before a final response");
     expect(registry).toContain("inboxForPrincipal");
-    expect(registry).toContain("WHERE t.principal_id = ?");
+    expect(source("packages", "control-plane", "src", "task-operator-inbox.ts")).toContain("WHERE t.principal_id = ?");
     expect(registry).toContain("projectWithinWorkspace");
     expect(gateway).toContain("SOVEREIGN_TASK_INBOX");
-    expect(gateway).toContain("operatorInboxNotice(operatorInbox)");
-    expect(gateway).toContain("structuredContent: structuredToolResult");
-    expect(
-      [gateway, source("apps", "gateway", "src", "mcp-tool-result.ts")].join("\n"),
-    ).toContain("operatorInbox: JSON.parse");
-    expect(gateway).toContain("Call tasks.inbox before starting work");
+    const completion = source("apps", "gateway", "src", "mcp-tool-completion.ts");
+    const gatewaySyntax = ts.createSourceFile("app.ts", gateway, ts.ScriptTarget.Latest, true);
+    const completionSyntax = ts.createSourceFile("mcp-tool-completion.ts", completion, ts.ScriptTarget.Latest, true);
+    const renderingSyntax = ts.createSourceFile("mcp-response-budget.ts",
+      source("apps", "gateway", "src", "mcp-response-budget.ts"), ts.ScriptTarget.Latest, true);
+    const completionImport = gatewaySyntax.statements.filter(ts.isImportDeclaration).find(
+      (node) => ts.isStringLiteral(node.moduleSpecifier) &&
+        node.moduleSpecifier.text === "./mcp-tool-completion.js",
+    );
+    expect(completionImport?.importClause?.isTypeOnly).toBe(false);
+    const bindings = completionImport?.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) throw new Error("Missing completion import");
+    const factoryImport = bindings.elements.find(
+      (node) => (node.propertyName ?? node.name).text === "createMcpToolCompletion",
+    );
+    expect(factoryImport?.isTypeOnly).toBe(false);
+    const factoryBinding = syntaxNodes(gatewaySyntax, ts.isVariableDeclaration).find(
+      (node) => node.initializer && ts.isCallExpression(node.initializer) &&
+        ts.isIdentifier(node.initializer.expression) &&
+        node.initializer.expression.text === factoryImport!.name.text,
+    );
+    if (!factoryBinding?.initializer || !ts.isCallExpression(factoryBinding.initializer)) {
+      throw new Error("Missing completion factory binding");
+    }
+    expect(factoryBinding.initializer.arguments.map((node) => node.getText())).toEqual([
+      "catalog", "principal", "onTaskCoordinationInbox", "onTaskOperatorInbox",
+    ]);
+    const completionReturns = syntaxNodes(gatewaySyntax, ts.isReturnStatement).flatMap((node) => {
+      const expression = node.expression;
+      const call = expression && ts.isAwaitExpression(expression) ? expression.expression : expression;
+      return call && ts.isCallExpression(call) && ts.isIdentifier(call.expression) &&
+        call.expression.text === factoryBinding.name.getText() ? [call] : [];
+    });
+    // Both success and error replies must use the imported completion path.
+    expect(completionReturns.map((call) => call.arguments.map((node) => node.getText()))).toEqual([
+      ["request.params.name", "sessionId", "presented.result", "presented.images", "false", "signal", "request.params.arguments"],
+      ["request.params.name", "sessionId", "errorResult", "[]", "true", "signal", "request.params.arguments"],
+    ]);
+    const complete = completionSyntax.statements.filter(ts.isFunctionDeclaration).find(
+      (node) => node.name?.text === "createMcpToolCompletion",
+    );
+    expect(complete).toBeDefined();
+    const completionCalls = syntaxNodes(complete!, ts.isCallExpression);
+    expect(completionCalls.filter((node) => node.expression.getText() === "operatorInbox")
+      .map((node) => node.arguments.map((argument) => argument.getText()))).toEqual([
+        ["operatorProvider", "principal", "toolName", "sessionId", "operatorAvailable",
+          "limits === undefined ? undefined : inbox => withinResponseBudget(render(inbox), limits, reserve)"],
+      ]);
+    const renderingImport = completionSyntax.statements.filter(ts.isImportDeclaration).find(
+      (node) => ts.isStringLiteral(node.moduleSpecifier) &&
+        node.moduleSpecifier.text === "./mcp-response-budget.js",
+    );
+    expect(renderingImport?.importClause?.isTypeOnly).toBe(false);
+    const renderingBindings = renderingImport?.importClause?.namedBindings;
+    if (!renderingBindings || !ts.isNamedImports(renderingBindings)) throw new Error("Missing result renderer import");
+    const rendererImport = renderingBindings.elements.find(
+      (node) => (node.propertyName ?? node.name).text === "renderMcpToolResult",
+    );
+    expect(rendererImport?.isTypeOnly).toBe(false);
+    expect(completionCalls.filter((node) => node.expression.getText() === rendererImport!.name.text)
+      .map((node) => node.arguments.map((argument) => argument.getText()))).toEqual([
+        ["result", "operator", "coordination", "images", "isError", "limits"],
+      ]);
+    const renderResult = renderingSyntax.statements.filter(ts.isFunctionDeclaration).find(
+      (node) => node.name?.text === "renderMcpToolResult",
+    );
+    expect(renderResult).toBeDefined();
+    expect(syntaxNodes(renderResult!, ts.isCallExpression).filter((node) => node.expression.getText() === "structuredToolResult")
+      .map((node) => node.arguments.map((argument) => argument.getText()))).toEqual([["primary"]]);
+    const properties = syntaxNodes(renderResult!, ts.isPropertyAssignment);
+    const structured = properties.find((node) => node.name.getText() === "structuredContent");
+    const content = properties.find((node) => node.name.getText() === "content");
+    expect(structured).toBeDefined();
+    expect(content).toBeDefined();
+    expect(syntaxNodes(structured!.initializer, ts.isPropertyAssignment).find(
+      (node) => node.name.getText() === "operatorInbox",
+    )?.initializer.getText()).toBe("operator.value");
+    expect(syntaxNodes(structured!.initializer, ts.isSpreadAssignment).some(
+      (node) => node.expression.getText() === "structuredToolResult(primary)",
+    )).toBe(true);
+    expect(syntaxNodes(content!.initializer, ts.isPropertyAccessExpression).some(
+      (node) => node.getText() === "operator.notice",
+    )).toBe(true);
+    const operator = completionSyntax.statements.filter(ts.isFunctionDeclaration).find(
+      (node) => node.name?.text === "operatorInbox",
+    );
+    expect(operator).toBeDefined();
+    expect(syntaxNodes(operator!, ts.isCallExpression).filter(
+      (node) => node.expression.getText() === "catalog.invoke",
+    )).toHaveLength(0);
+    expect(syntaxNodes(operator!, ts.isCallExpression).filter(
+      (node) => node.expression.getText() === "provider",
+    ).map((node) => node.arguments.map((argument) => argument.getText().replace(/\s/gu, "")))).toEqual([
+      ["{principalId:principal.id,sessionId,messageLimit:20," +
+        "...(fits===undefined?{}:{fits:(value:unknown)=>{" +
+        "if(record(value)&&value.totalPendingUserMessageCount===0)returntrue;" +
+        "constnotice=operatorNotice(value);returnnotice!==undefined&&fits(notice);}}),}"],
+    ]);
+    expect(syntaxNodes(operator!, ts.isCallExpression).filter(
+      (node) => node.expression.getText() === "operatorNotice",
+    ).map((node) => node.arguments.map((argument) => argument.getText()))).toEqual([["value"], ["inbox"]]);
+    const notice = completionSyntax.statements.filter(ts.isFunctionDeclaration).find(
+      (node) => node.name?.text === "operatorNotice",
+    );
+    expect(notice).toBeDefined();
+    expect(syntaxNodes(notice!, ts.isStringLiteral).some(
+      (node) => node.text === "SOVEREIGN_TASK_INBOX",
+    )).toBe(true);
+    expect(syntaxNodes(notice!, ts.isCallExpression).some(
+      (node) => node.expression.getText() === "JSON.parse" &&
+        node.arguments[0]?.getText() === "serialized",
+    )).toBe(true);
+    expect(gateway).toContain("Use tasks.inbox to explicitly review all tasks");
     expect(gateway).toContain(
-      "acknowledge its latest sequence with tasks.heartbeat",
+      "acknowledge their latest delivered sequence with tasks.heartbeat",
     );
     const integration = source(
       "packages",
@@ -653,7 +523,7 @@ describe("task and Agent hub static security guards", () => {
     );
     expect(controller).toContain("createTaskGatewayToolDefinitions(");
     expect(controller).toContain("createTaskGatewaySessionCallbacks(");
-    expect(integration).toContain('"tasks.inbox"');
+    expect(integration).toContain("onTaskOperatorInbox: (request) => registry.inboxForSession(");
     expect(integration).toContain("...createTaskTools(");
   });
 });

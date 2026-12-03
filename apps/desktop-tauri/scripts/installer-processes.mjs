@@ -1,6 +1,6 @@
 import { basename, resolve } from "node:path";
 import {
-  assertRestartTargetUnchanged, listRestartProcesses, stopRestartTree,
+  assertRestartTargetUnchanged, listRestartProcesses,
   trackRestartTree, waitForTreeExit,
 } from "./restart-portable.mjs";
 import { requestGracefulRestartExit } from "./restart-exit-request.mjs";
@@ -38,14 +38,9 @@ export async function stopInstalledApplication(executable, expected) {
   if (gracefulRequest?.requested && !gracefulRequest.exited) {
     throw new Error("The restart control process has not exited; installation did not start.");
   }
-  let remaining = await waitForTreeExit(tree, 15_000);
-  let forced = [];
-  if (remaining.processes.length > 0) {
-    forced = stopRestartTree(remaining.processes);
-    remaining = await waitForTreeExit(remaining.processes, 10_000);
-  }
+  const remaining = await waitForTreeExit(tree, 15_000);
   if (remaining.processes.length || installerProcessSnapshot(executable).target.shell !== null) {
     throw new Error("The selected installed process tree is still running; installation did not start.");
   }
-  return { gracefulRequest, forced };
+  return { gracefulRequest };
 }

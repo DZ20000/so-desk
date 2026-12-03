@@ -106,6 +106,8 @@ A full restart, Renderer activation, and Runtime Host cutover are different tran
 
 Create an immutable installer candidate from clean committed source:
 
+Installer and portable package commands share the Tauri build hook: `prepare:runtime`, then `test:native:prepared`, then the renderer build. The prepared lane runs launcher tests and the explicit Windows/Runtime Vitest file list serially, without building the runtime again. Run `pnpm test:native` for standalone preparation and acceptance; `pnpm verify:push` keeps the fast checks. Default Vitest still includes all tests.
+
 ```powershell
 pnpm make:windows
 ```

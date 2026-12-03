@@ -12,7 +12,6 @@ const TASK_STEP_STATUSES = new Set<string>([
 
 export function validateTaskStepList(steps: readonly TaskStep[]): void {
   const ids = new Set<string>();
-  let runningCount = 0;
 
   for (const step of steps) {
     if (typeof step.id !== "string" || step.id.trim().length === 0) {
@@ -37,12 +36,6 @@ export function validateTaskStepList(steps: readonly TaskStep[]): void {
     ) {
       throw new Error(`Task step ${step.id} has an invalid update timestamp.`);
     }
-    if (step.status === "running") runningCount += 1;
   }
 
-  if (runningCount > 1) {
-    throw new Error(
-      "Task step list cannot contain more than one running step.",
-    );
-  }
 }

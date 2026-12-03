@@ -1,0 +1,28 @@
+@layer pages {
+  .task-attachment-composer { display: grid; gap: 8px; min-width: 0; margin-bottom: 0; }
+  .task-attachment-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+  .task-attachment-send { margin-inline-start: auto; flex: 0 0 auto; }
+  .task-attachment-icon { display: block; flex: 0 0 16px; width: 16px; height: 16px; background: currentColor; mask: center / contain no-repeat; }
+  .task-attachment-icon[data-kind="image"] { mask-image: url("./attachment-assets/image.svg"); }
+  .task-attachment-icon[data-kind="file"] { mask-image: url("./attachment-assets/document.svg"); }
+  .task-attachment-icon[data-kind="attach"] { flex-basis: 20px; width: 20px; height: 20px; mask-image: url("./attachment-assets/attach.svg"); }
+  .task-attachment-drafts, .task-attachment-messages { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; min-width: 0; }
+  .task-attachment-drafts { max-height: min(180px, 26vh); overflow-y: auto; scrollbar-gutter: stable; }
+  .task-attachment-draft { padding: 8px 8px 8px 12px; border: 1px solid var(--line-control); border-radius: var(--r-sm); background: var(--fill-secondary); min-width: 0; }
+  .task-attachment-row { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--fg-secondary); }
+  .task-attachment-identity { display: grid; flex: 1; min-width: 0; gap: 4px; }
+  .task-attachment-identity strong, .task-attachment-name { color: var(--fg-primary); font-size: var(--text-body); font-weight: var(--weight-strong); line-height: var(--leading-body); overflow-wrap: anywhere; }
+  .task-attachment-identity span, .task-attachment-help, .task-attachment-meta, .task-attachment-notice { color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .task-attachment-help, .task-attachment-meta { margin: 0; }
+  .task-attachment-help { overflow-wrap: anywhere; }
+  .task-attachment-notice { display: grid; gap: 4px; min-width: 0; padding-top: 8px; overflow-wrap: anywhere; }
+  .task-attachment-notice code, .task-attachment-path { font-family: var(--font-mono); font-size: var(--text-caption); line-height: var(--leading-caption); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .task-attachment-messages { white-space: normal; width: 100%; }
+  .tasks-bubble > .task-attachment-messages:not(:first-child) { margin-top: 8px; }
+  .task-attachment-message { display: grid; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg-inset); }
+  .task-attachment-message > .sv-button { justify-self: start; }
+  .task-attachment-message .task-attachment-row { align-items: flex-start; }
+  .task-attachment-message .task-attachment-icon { margin-top: 2px; }
+  .task-attachment-path { display: block; color: var(--fg-secondary); min-width: 0; }
+  .tasks-message[data-kind="agent"] > .task-attachment-messages { margin-top: 8px; }
+}

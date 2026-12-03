@@ -341,6 +341,7 @@ describe("Task coordination v1 migration", () => {
     const database = directDatabase(value.databasePath);
     database.exec(`
       PRAGMA foreign_keys = OFF;
+      DROP TABLE IF EXISTS task_coordination_v2_attachments;
       DROP TABLE IF EXISTS ${BROADCAST_TABLE};
       DROP TABLE IF EXISTS ${MESSAGE_TABLE};
       DROP TABLE IF EXISTS ${CURSOR_TABLE};

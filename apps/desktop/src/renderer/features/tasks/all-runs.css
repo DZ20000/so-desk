@@ -1,0 +1,27 @@
+@layer pages {
+  .all-runs-toolbar { display: flex; align-items: center; gap: 8px; padding: 12px 0; flex: 0 0 auto; min-width: 0; }
+  .all-runs-search { flex: 1 1 240px; max-width: 320px; min-width: 100px; }
+  .all-runs-filter { flex: 0 1 180px; min-width: 120px; }
+  .all-runs-body { display: flex; flex: 1; flex-direction: column; gap: 16px; min-height: 0; min-width: 0; }
+  .all-runs-list-scroll { flex: 1; min-height: 0; }
+  .all-runs-body[data-detail="true"] .all-runs-list-scroll { flex: 0 1 38%; min-height: 112px; max-height: 280px; }
+  .all-runs-detail { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
+  .all-runs-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; padding-inline: 12px; }
+  .all-runs-detail-heading h2 { margin: 0; flex: 0 0 auto; color: var(--fg-primary); font-size: var(--text-small); line-height: var(--leading-small); font-weight: var(--weight-strong); }
+  .all-runs-detail-heading > span { min-width: 0; color: var(--fg-tertiary); font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .all-runs-detail > .tasks-run-detail { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+  .all-runs-detail .tasks-run-head { flex: 0 0 auto; }
+  .all-runs-detail .tasks-run-detail > .sv-tabs { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+  .all-runs-detail .tasks-run-output-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+  .all-runs-detail .tasks-run-output { flex: 1; min-height: 0; max-height: none; }
+  .all-runs-select, .all-runs-note { margin: 0; color: var(--fg-tertiary); font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .all-runs-select { padding: 8px 12px; }
+  .all-runs-note { padding-top: 8px; }
+  @media (max-width: 720px) {
+    .all-runs-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .all-runs-search { grid-column: 1 / -1; max-width: none; }
+    .all-runs-filter { min-width: 0; }
+    .all-runs-body { gap: 8px; }
+    .all-runs-detail-heading { padding-inline: 4px; }
+  }
+}

@@ -31,6 +31,8 @@ class FakeCutoverAdapter implements RuntimeCutoverHostAdapter {
   snapshots = 0;
   canaries = 0;
 
+  assertResourceIdle(): void {}
+
   trafficStatus(): DesktopRuntimeTrafficStatus | null {
     return this.gateway === null ? null : { ...this.gateway };
   }
@@ -231,6 +233,41 @@ describe("RuntimeCutoverGate", () => {
     });
     expect(adapter.restoredCheckpointId).toBe(checkpoint.checkpointId);
     expect(gate.admit("state.get")).toBeTypeOf("function");
+  });
+
+  it("keeps both gates open when live resources refuse replacement", () => {
+    const { adapter, gate } = activeGate();
+    adapter.quiesceTraffic = () => {
+      throw new RuntimeError("POLICY_DENIED", "Background work still belongs to this owner.", 409);
+    };
+
+    expect(() => gate.quiesce()).toThrow(/Background work/u);
+    expect(gate.status()).toMatchObject({
+      controlQuiesced: false,
+      controlGeneration: 0,
+      checkpointId: null,
+      trafficDetached: false,
+      gateway: { generation: 0, acceptingRequests: true },
+    });
+    const release = gate.admit("runs.get");
+    release();
+    expect(adapter.snapshots).toBe(0);
+    expect(adapter.detachedCheckpointId).toBeNull();
+  });
+
+  it("refuses an idle HTTP drain when an admitted call left a live resource", async () => {
+    const { adapter, gate } = activeGate();
+    const quiesced = gate.quiesce();
+    adapter.assertResourceIdle = () => {
+      throw new RuntimeError("POLICY_DENIED", "A background run is still owned.", 409);
+    };
+    await expect(gate.drain({
+      controlGeneration: quiesced.controlGeneration,
+      gatewayGeneration: quiesced.gateway?.generation ?? null,
+      timeoutMs: 100,
+    })).rejects.toMatchObject({ code: "POLICY_DENIED" });
+    expect(adapter.snapshots).toBe(0);
+    expect(gate.status().resourceDrain).toBe("scr.runtime-resource-drain/v1");
   });
 
   it("binds traffic detachment to the exact checkpoint and fencing token", async () => {

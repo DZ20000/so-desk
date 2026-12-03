@@ -156,11 +156,11 @@ describe("retained Gateway workspaces", () => {
           name: "files.read",
           arguments: { workspaceId: "b", path: "identity.txt" },
         });
-        expect(read.isError).not.toBe(true);
-        expect(result(read)).toMatchObject({
-          workspaceId: "a",
-          content: "project A",
-        });
+        expect(read.isError).toBe(true);
+        expect(result(read)).toMatchObject({ error: { code: "WORKSPACE_NOT_FOUND" } });
+        expect(result(await client.callTool({
+          name: "files.read", arguments: { path: "identity.txt" },
+        }))).toMatchObject({ workspaceId: "a", content: "project A" });
         expect(
           result(
             await client.callTool({ name: "test.context", arguments: {} }),
@@ -190,7 +190,12 @@ describe("retained Gateway workspaces", () => {
   });
 
   it("reaches an authorized second directory and answers to that directory's own level", async () => {
-    const current = await fixture({ reachableWorkspaceIds: ["b"], externalPermissionProfile: "bypass" });
+    const completedReads: Array<string | null> = [];
+    const current = await fixture({ reachableWorkspaceIds: ["b"], externalPermissionProfile: "bypass",
+      onExternalToolActivity: event => {
+        if (event.toolName === "files.read" && event.phase === "completed") completedReads.push(event.workspaceId);
+      },
+    });
     const { runtime, a, b, token } = current;
     await runtime.registerWorkspace({ id: "b", root: b, label: "b", externalPermissionProfile: "bypass" });
     const client = await connect(runtime, token);
@@ -202,6 +207,7 @@ describe("retained Gateway workspaces", () => {
       expect(result(await client.callTool({
         name: "files.read", arguments: { workspaceId: "b", path: "identity.txt" },
       }))).toMatchObject({ content: "project B" });
+      expect(completedReads).toEqual(["a", "b"]);
 
       // The second directory's own level decides, not the level of the
       // catalog that served the tool.
@@ -219,11 +225,19 @@ describe("retained Gateway workspaces", () => {
       expect(allowed.isError).not.toBe(true);
       await expect(readFile(join(a, "allowed.txt"), "utf8")).resolves.toBe("allowed");
 
-      // A directory the operator never authorized is not addressable: the id
-      // is ignored and the call lands on the bound directory instead.
-      expect(result(await client.callTool({
-        name: "files.read", arguments: { workspaceId: "unknown-workspace", path: "identity.txt" },
-      }))).toMatchObject({ content: "project A" });
+      // An explicit unknown target must fail before a read or write can land elsewhere.
+      for (const [name, args] of [
+        ["files.read", { path: "identity.txt" }],
+        ["files.create", { path: "wrong-target.txt", content: "must not be written" }],
+      ] as const) {
+        const unknown = await client.callTool({
+          name, arguments: { workspaceId: "unknown-workspace", ...args },
+        });
+        expect(unknown.isError).toBe(true);
+        expect(result(unknown)).toMatchObject({ error: { code: "WORKSPACE_NOT_FOUND" } });
+      }
+      await expect(readFile(join(a, "wrong-target.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(join(b, "wrong-target.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       await client.close();
       await current.close();

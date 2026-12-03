@@ -1,0 +1,43 @@
+@layer pages {
+  .overview-page { display: flex; flex-direction: column; gap: var(--space-6); min-width: 0; container: overview / inline-size; }
+  .overview-section-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: var(--control-md); }
+  .overview-task-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); margin-inline-end: calc(-1 * var(--space-2)); }
+  /* One heading style for every group; the group name says what it is. */
+  .overview-section-title, .overview-group-title { margin: 0; color: var(--fg-primary); font-size: var(--text-body); line-height: var(--leading-body); font-weight: var(--weight-strong); }
+  .overview-task-group { min-width: 0; }
+  .overview-task-group > .overview-section-header { margin-bottom: var(--space-1); }
+  .overview-live { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+  .overview-task-rows { display: flex; flex-direction: column; gap: 0; min-width: 0; margin-inline: calc(-1 * var(--space-3)); }
+  .overview-task-group > .sv-button { margin-top: var(--space-1); margin-inline-start: calc(-1 * var(--space-2)); }
+  .overview-secondary { margin: 0; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-small); }
+  .overview-truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .overview-backlog { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; }
+  .overview-backlog > .sv-button { flex: none; margin-inline-end: calc(-1 * var(--space-2)); }
+  .overview-summary { min-width: 0; border-bottom: 1px solid var(--line-subtle); padding-bottom: var(--space-2); }
+  .overview-summary-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-1); min-width: 0; margin-inline-start: calc(-1 * var(--space-2)); }
+  .overview-summary-line > .sv-button { color: var(--fg-secondary); font-size: var(--text-caption); font-weight: var(--weight-regular); }
+  .overview-summary-line > .sv-button[data-hovered] { color: var(--fg-primary); }
+  .overview-setup { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+  .overview-approvals { display: flex; flex-direction: column; gap: var(--space-1); }
+  .overview-approvals-link { align-self: flex-start; margin-inline-start: calc(-1 * var(--space-2)); font-weight: var(--weight-strong); }
+  .overview-approval-list { list-style: none; margin: 0 calc(-1 * var(--space-3)); padding: 0; display: flex; flex-direction: column; gap: 0; }
+  .overview-approval-row { display: flex; align-items: center; width: 100%; min-height: 52px; padding: var(--space-2) var(--space-3); gap: var(--space-3);
+    border: 0; border-radius: var(--r-md); background: transparent;
+    color: var(--fg-primary); font: inherit; text-align: start; cursor: pointer; transition: background-color var(--dur-1) var(--ease-standard); }
+  .overview-approval-row[data-hovered] { background: var(--fill-hover); }
+  .overview-approval-row[data-pressed] { background: var(--fill-pressed); }
+  .overview-approval-row[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .overview-approval-row[data-disabled] { opacity: .6; cursor: default; }
+  .overview-approval-row > .sv-icon { flex: none; color: var(--fg-secondary); }
+  .overview-approval-copy { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+  .overview-approval-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-body); font-weight: var(--weight-strong); }
+  .overview-approval-time { flex: none; color: var(--fg-secondary); font-size: var(--text-caption); white-space: nowrap; }
+  .overview-approval-action { flex: none; white-space: nowrap; color: var(--fg-secondary); font-size: var(--text-small); }
+  .overview-loading { padding-block: var(--space-3); }
+  .overview-empty { margin: 0; padding-block: var(--space-2); color: var(--fg-secondary); font-size: var(--text-body); line-height: var(--leading-body); }
+  @container overview (max-width: 540px) {
+    .overview-section-header { flex-wrap: wrap; }
+    .overview-approval-row { gap: var(--space-2); }
+    .overview-approval-time { display: none; }
+  }
+}

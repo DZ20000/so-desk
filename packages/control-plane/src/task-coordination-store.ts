@@ -1,4 +1,4 @@
-import { TaskCoordinationOperatorView } from "./task-coordination-operator-view.js";
+import { TaskCoordinationPiggybackStore } from "./task-coordination-piggyback-store.js";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -42,6 +42,8 @@ import {
   normalizeMessageBody,
   optionalExpiry,
   pendingSql,
+  recipientAddressMatches,
+  recipientAddressSql,
   requestHash,
   requiredIdentifier,
   requiredSequence,
@@ -58,7 +60,7 @@ export type {
   TaskCoordinationStoreOptions,
 } from "./task-coordination-store-core.js";
 
-export class TaskCoordinationStore extends TaskCoordinationOperatorView {
+export class TaskCoordinationStore extends TaskCoordinationPiggybackStore {
   #boundedRows(
     rows: readonly CoordinationRow[],
     limit: number,
@@ -111,45 +113,6 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
     return row.value;
   }
 
-  #markRead(
-    rows: readonly CoordinationRow[],
-    task: TaskIdentityRow,
-    sessionId: string,
-    timestamp: string,
-  ): boolean {
-    let changed = false;
-    for (const row of rows) {
-      if (row.recipient_principal_id !== task.principal_id) continue;
-      const update = this.database
-        .prepare(
-          `
-          UPDATE ${MESSAGE_TABLE}
-          SET
-            delivered_at = COALESCE(delivered_at, ?),
-            delivered_session_id = COALESCE(delivered_session_id, ?),
-            delivered_agent_id = COALESCE(delivered_agent_id, ?),
-            delivered_agent_name = COALESCE(delivered_agent_name, ?),
-            read_at = COALESCE(read_at, ?)
-          WHERE id = ?
-            AND cancelled_at IS NULL
-            AND (expires_at IS NULL OR expires_at > ?)
-            AND (delivered_at IS NULL OR read_at IS NULL)
-        `,
-        )
-        .run(
-          timestamp,
-          sessionId,
-          task.agent_id,
-          task.agent_name,
-          timestamp,
-          row.id,
-          timestamp,
-        );
-      changed = changed || update.changes > 0;
-    }
-    return changed;
-  }
-
   #sourceForOperation(
     taskId: string,
     principalId: string,
@@ -178,6 +141,61 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
     }
   }
 
+  #replay(
+    input: SendTaskCoordinationMessageInput & { readonly replyToMessageId: string | null },
+    principalId: string,
+    timestamp: string,
+  ): SendTaskCoordinationMessageResult | null {
+    const { sourceTaskId, sourceAgentId, targetTaskId, idempotencyKey } = input;
+    const digest = messageRequestHash(sourceTaskId, targetTaskId, normalizeMessageBody(input),
+      input.replyToMessageId, input.expectedRecipientAgentId);
+    const rows = this.database
+      .prepare(
+        `
+      SELECT * FROM ${MESSAGE_TABLE}
+      WHERE sender_task_id = ? AND idempotency_key = ? ORDER BY ordinal LIMIT 2
+    `,
+      )
+      .all(sourceTaskId, idempotencyKey) as unknown as CoordinationRow[];
+    const batch = this.database
+      .prepare(
+        `
+      SELECT sender_principal_id FROM ${BROADCAST_TABLE}
+      WHERE sender_task_id = ? AND idempotency_key = ?
+    `,
+      )
+      .get(sourceTaskId, idempotencyKey) as
+      Pick<BroadcastRow, "sender_principal_id"> | undefined;
+    const existing = rows[0];
+    if (existing !== undefined) {
+      this.#assertReplayIdentity(existing, sourceAgentId, principalId);
+      if (
+        batch !== undefined ||
+        rows.length !== 1 ||
+        existing.recipient_task_id !== targetTaskId ||
+        existing.reply_to_message_id !== input.replyToMessageId ||
+        existing.request_hash !== digest
+      ) {
+        conflict(
+          "Coordination idempotency key was reused for another request or operation.",
+        );
+      }
+      return {
+        schemaVersion: "scr.task-coordination-send/v2" as const,
+        created: false,
+        message: this.mapMessage(existing, timestamp),
+      };
+    }
+    if (batch !== undefined) {
+      if (batch.sender_principal_id !== principalId)
+        taskNotFound(sourceTaskId);
+      conflict(
+        "Coordination idempotency key was reused for another operation.",
+      );
+    }
+    return null;
+  }
+
   send(
     input: SendTaskCoordinationMessageInput,
     context: TaskCoordinationContext,
@@ -203,7 +221,8 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       "Coordination idempotency key",
     );
     const body = normalizeMessageBody(input);
-    const digest = messageRequestHash(sourceTaskId, targetTaskId, body, null);
+    const expectedRecipientAgentId = input.expectedRecipientAgentId === undefined ? undefined
+      : requiredIdentifier(input.expectedRecipientAgentId, "Expected recipient Agent ID");
     const principalId = requiredIdentifier(context.principalId, "Principal ID");
     const workspaceRoot = this.workspaceRoot(context);
     const timestamp = isoTimestamp(context.now);
@@ -213,50 +232,10 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
         principalId,
         workspaceRoot,
       );
-      const rows = this.database
-        .prepare(
-          `
-        SELECT * FROM ${MESSAGE_TABLE}
-        WHERE sender_task_id = ? AND idempotency_key = ? ORDER BY ordinal LIMIT 2
-      `,
-        )
-        .all(sourceTaskId, idempotencyKey) as unknown as CoordinationRow[];
-      const batch = this.database
-        .prepare(
-          `
-        SELECT sender_principal_id FROM ${BROADCAST_TABLE}
-        WHERE sender_task_id = ? AND idempotency_key = ?
-      `,
-        )
-        .get(sourceTaskId, idempotencyKey) as
-        Pick<BroadcastRow, "sender_principal_id"> | undefined;
-      const existing = rows[0];
-      if (existing !== undefined) {
-        this.#assertReplayIdentity(existing, sourceAgentId, principalId);
-        if (
-          batch !== undefined ||
-          rows.length !== 1 ||
-          existing.recipient_task_id !== targetTaskId ||
-          existing.reply_to_message_id !== null ||
-          existing.request_hash !== digest
-        ) {
-          conflict(
-            "Coordination idempotency key was reused for another request or operation.",
-          );
-        }
-        return {
-          schemaVersion: "scr.task-coordination-send/v2" as const,
-          created: false,
-          message: this.mapMessage(existing, timestamp),
-        };
-      }
-      if (batch !== undefined) {
-        if (batch.sender_principal_id !== principalId)
-          taskNotFound(sourceTaskId);
-        conflict(
-          "Coordination idempotency key was reused for another operation.",
-        );
-      }
+      const replay = this.#replay({ ...input, sourceTaskId, sourceSessionId, sourceAgentId,
+        targetTaskId, idempotencyKey, ...(expectedRecipientAgentId === undefined ? {} : { expectedRecipientAgentId }),
+        replyToMessageId: null }, principalId, timestamp);
+      if (replay !== null) return replay;
       if (sourceTaskId === targetTaskId) {
         invalid("Task coordination cannot target the source Task itself.");
       }
@@ -285,6 +264,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           sourceSessionId,
           sourceAgentId,
           targetTaskId,
+          ...(expectedRecipientAgentId === undefined ? {} : { expectedRecipientAgentId }),
           idempotencyKey,
           correlationId: randomUUID(),
           replyToMessageId: null,
@@ -332,16 +312,13 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       invalid("Task coordination broadcast cannot target its source Task.");
     }
     const sortedTargets = [...targetTaskIds].sort();
-    const { kind, content, requiresAcknowledgement, expiresAt } =
-      normalizeMessageBody(input);
+    const body = normalizeMessageBody(input);
+    const { kind, content, requiresAcknowledgement, expiresAt } = body;
     const timestamp = isoTimestamp(context.now);
     const digest = requestHash({
       sourceTaskId,
       targetTaskIds: sortedTargets,
-      kind,
-      content,
-      requiresAcknowledgement,
-      expiresAt,
+      ...body,
     });
     const principalId = requiredIdentifier(context.principalId, "Principal ID");
     const workspaceRoot = this.workspaceRoot(context);
@@ -516,6 +493,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       input.replyToMessageId,
       "Reply message ID",
     );
+    const idempotencyKey = requiredIdentifier(input.idempotencyKey, "Coordination idempotency key");
     const principalId = requiredIdentifier(context.principalId, "Principal ID");
     const workspaceRoot = this.workspaceRoot(context);
     const timestamp = isoTimestamp(context.now);
@@ -527,6 +505,12 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       ) {
         taskNotFound(parentId);
       }
+      const sender = this.#sourceForOperation(sourceTaskId, principalId, workspaceRoot);
+      const replyInput = { ...input, sourceTaskId, sourceSessionId, sourceAgentId, idempotencyKey,
+        targetTaskId: parent.sender_task_id, replyToMessageId: parent.id,
+        ...(parent.recipient_address_mode === "agent" ? { expectedRecipientAgentId: parent.sender_agent_id } : {}) };
+      const replay = this.#replay(replyInput, principalId, timestamp);
+      if (replay !== null) return replay;
       if (parent.cancelled_at !== null) {
         conflict("Cancelled coordination cannot be replied to.");
       }
@@ -538,7 +522,6 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       ) {
         conflict("Expired coordination cannot be replied to.");
       }
-      const sender = this.task(sourceTaskId);
       this.assertOwnedTask(
         sender,
         sourceAgentId,
@@ -547,6 +530,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
         "Coordination reply sender",
         true,
       );
+      if (!recipientAddressMatches(parent, sender)) taskNotFound(parentId);
       const recipient = this.task(parent.sender_task_id);
       this.assertRecipient(recipient, workspaceRoot, true);
       if (recipient.principal_id !== parent.sender_principal_id) {
@@ -562,13 +546,8 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       );
       const sent = this.insertMessage(
         {
-          ...input,
-          sourceTaskId,
-          sourceSessionId,
-          sourceAgentId,
-          targetTaskId: recipient.id,
+          ...replyInput,
           correlationId: parent.correlation_id,
-          replyToMessageId: parent.id,
         },
         sender,
         recipient,
@@ -650,6 +629,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           WHERE recipient_task_id = ?
             AND recipient_principal_id = ?
             AND recipient_sequence > ?
+            AND ${recipientAddressSql()}
             ${pendingOnly ? `AND ${pendingSql()}` : ""}
           ORDER BY recipient_sequence ASC
           LIMIT ?
@@ -663,7 +643,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           limit + 1,
         ) as unknown as CoordinationRow[];
       const page = this.#boundedRows(rows, limit, timestamp);
-      changed = this.#markRead(page.rows, task, sessionId, timestamp);
+      changed = this.markRead(page.rows, task, sessionId, timestamp);
       const messages = page.rows.map((row) =>
         this.mapMessage(this.message(row.id), timestamp),
       );
@@ -725,6 +705,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           WHERE sender_task_id = ?
             AND sender_principal_id = ?
             AND sender_sequence > ?
+            AND (recipient_address_mode = 'task' OR sender_agent_id = ?)
           ORDER BY sender_sequence ASC
           LIMIT ?
         `,
@@ -733,6 +714,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           task.id,
           principalId,
           afterSequence,
+          agentId,
           limit + 1,
         ) as unknown as CoordinationRow[];
       const page = this.#boundedRows(rows, limit, timestamp);
@@ -742,10 +724,11 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           SELECT COUNT(*) AS value FROM ${MESSAGE_TABLE}
           WHERE sender_task_id = ?
             AND sender_principal_id = ?
+            AND (recipient_address_mode = 'task' OR sender_agent_id = ?)
             AND ${pendingSql()}
         `,
         )
-        .get(task.id, principalId, timestamp) as { readonly value: number };
+        .get(task.id, principalId, agentId, timestamp) as { readonly value: number };
       const resultPage: TaskCoordinationOutbox = {
         schemaVersion: TASK_COORDINATION_OUTBOX_SCHEMA_VERSION,
         taskId: task.id,
@@ -806,13 +789,14 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           SELECT 1 AS value FROM ${MESSAGE_TABLE}
           WHERE correlation_id = ?
             AND (
-              (sender_task_id = ? AND sender_principal_id = ?)
-              OR (recipient_task_id = ? AND recipient_principal_id = ?)
+              (sender_task_id = ? AND sender_principal_id = ?
+                AND (recipient_address_mode = 'task' OR sender_agent_id = ?))
+              OR (recipient_task_id = ? AND recipient_principal_id = ? AND ${recipientAddressSql()})
             )
           LIMIT 1
         `,
         )
-        .get(correlationId, task.id, principalId, task.id, principalId) as
+        .get(correlationId, task.id, principalId, agentId, task.id, principalId) as
         { readonly value: number } | undefined;
       if (participant === undefined) taskNotFound(correlationId);
       const rows = this.database
@@ -822,8 +806,9 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           WHERE correlation_id = ?
             AND ordinal > ?
             AND (
-              (sender_task_id = ? AND sender_principal_id = ?)
-              OR (recipient_task_id = ? AND recipient_principal_id = ?)
+              (sender_task_id = ? AND sender_principal_id = ?
+                AND (recipient_address_mode = 'task' OR sender_agent_id = ?))
+              OR (recipient_task_id = ? AND recipient_principal_id = ? AND ${recipientAddressSql()})
             )
           ORDER BY ordinal ASC
           LIMIT ?
@@ -834,6 +819,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           afterOrdinal,
           task.id,
           principalId,
+          agentId,
           task.id,
           principalId,
           limit + 1,
@@ -842,7 +828,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       const incoming = page.rows.filter(
         (row) => row.recipient_task_id === task.id,
       );
-      changed = this.#markRead(incoming, task, sessionId, timestamp);
+      changed = this.markRead(incoming, task, sessionId, timestamp);
       const messages = page.rows.map((row) =>
         this.mapMessage(this.message(row.id), timestamp),
       );
@@ -889,15 +875,8 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
         agentId,
         context,
       );
-      const principalId = requiredIdentifier(
-        context.principalId,
-        "Principal ID",
-      );
       const before = this.message(messageId);
-      if (
-        before.recipient_task_id !== task.id ||
-        before.recipient_principal_id !== principalId
-      ) {
+      if (!recipientAddressMatches(before, task)) {
         taskNotFound(messageId);
       }
       const state = deliveryState(before, true, timestamp);
@@ -963,6 +942,7 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
           WHERE recipient_task_id = ?
             AND recipient_principal_id = ?
             AND recipient_sequence <= ?
+            AND ${recipientAddressSql()}
             AND requires_acknowledgement = 1
             AND read_at IS NOT NULL
             AND acknowledged_at IS NULL
@@ -1031,7 +1011,8 @@ export class TaskCoordinationStore extends TaskCoordinationOperatorView {
       const before = this.message(messageId);
       if (
         before.sender_task_id !== sender.id ||
-        before.sender_principal_id !== principalId
+        before.sender_principal_id !== principalId ||
+        (before.recipient_address_mode === "agent" && before.sender_agent_id !== sourceAgentId)
       ) {
         taskNotFound(messageId);
       }

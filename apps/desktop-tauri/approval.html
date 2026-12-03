@@ -2,38 +2,51 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
-    />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sovereign approval</title>
   </head>
-  <body>
-    <main class="approval-shell" aria-labelledby="approval-title">
-      <section class="approval-content" tabindex="0" aria-label="Approval request">
-      <header class="approval-header">
-        <div class="approval-heading">
-          <h1 id="approval-title">Approval required</h1>
-          <p class="approval-source">Connected Web Agent</p>
+  <body data-ui-surface="approval">
+    <!-- Canonical approval body: the Tauri mirror is checked for exact parity in tests. -->
+    <main class="approval-shell" data-testid="approval-dialog" data-phase="loading" data-risk="normal" role="dialog" aria-modal="true" aria-labelledby="approval-title" aria-describedby="approval-subtitle">
+      <section class="approval-content" tabindex="0" aria-label="Approval request" data-testid="scroll-region" data-region="approval-request">
+        <header class="approval-header">
+          <div class="approval-title-row">
+            <h1 id="approval-title">Loading request…</h1>
+            <button id="approval-close" class="approval-button approval-button-ghost approval-icon-button" type="button" aria-label="Close" disabled>
+              <!-- Fluent System Icons (Microsoft, MIT), shared 16 Regular subset. -->
+              <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.58859 2.71569L2.64645 2.64645C2.82001 2.47288 3.08944 2.4536 3.28431 2.58859L3.35355 2.64645L8 7.293L12.6464 2.64645C12.8417 2.45118 13.1583 2.45118 13.3536 2.64645C13.5488 2.84171 13.5488 3.15829 13.3536 3.35355L8.707 8L13.3536 12.6464C13.5271 12.82 13.5464 13.0894 13.4114 13.2843L13.3536 13.3536C13.18 13.5271 12.9106 13.5464 12.7157 13.4114L12.6464 13.3536L8 8.707L3.35355 13.3536C3.15829 13.5488 2.84171 13.5488 2.64645 13.3536C2.45118 13.1583 2.45118 12.8417 2.64645 12.6464L7.293 8L2.64645 3.35355C2.47288 3.17999 2.4536 2.91056 2.58859 2.71569L2.64645 2.64645L2.58859 2.71569Z"></path></svg>
+            </button>
+          </div>
+          <p id="approval-subtitle" class="approval-secondary">Independent approval window</p>
+        </header>
+        <div class="approval-status-row">
+          <span id="approval-status" class="approval-status">Loading</span>
+          <span id="approval-countdown" class="approval-countdown" role="timer" aria-live="off">—</span>
         </div>
-        <div id="approval-countdown" class="approval-countdown" role="timer" aria-live="off" data-no-i18n>—</div>
-      </header>
-        <p class="approval-guidance">Review the action and its scope before allowing it.</p>
-        <p id="approval-message" class="approval-message">Loading request…</p>
-        <div class="approval-tool-row"><span>Tool</span><code id="approval-tool" data-no-i18n>—</code></div>
-        <details class="approval-details" open>
-          <summary>Request details</summary>
-          <pre id="approval-detail" class="approval-detail" data-no-i18n></pre>
-        </details>
-        <p class="approval-expiry-note">No response before expiry means this request is denied.</p>
+        <dl class="approval-facts">
+          <div class="approval-fact"><dt id="approval-requester-label">Requester</dt><dd id="approval-requester" data-testid="approval-requester">—</dd></div>
+          <div class="approval-fact"><dt id="approval-target-label">Target</dt><dd id="approval-target" data-testid="approval-target">—</dd></div>
+          <div class="approval-fact" id="approval-workspace-row" hidden><dt id="approval-workspace-label">Workspace</dt><dd id="approval-workspace"></dd></div>
+          <div class="approval-fact"><dt id="approval-tool-label">Tool</dt><dd><code id="approval-tool">—</code></dd></div>
+        </dl>
+        <p id="approval-message" class="approval-message"></p>
+        <p id="approval-guidance" class="approval-secondary"></p>
+        <div class="approval-details">
+          <button id="approval-detail-toggle" type="button" class="approval-disclosure" aria-expanded="false" aria-controls="approval-detail-panel">
+            <span id="approval-detail-label">Request details</span>
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.14645 5.64645C3.34171 5.45118 3.65829 5.45118 3.85355 5.64645L8 9.79289L12.1464 5.64645C12.3417 5.45118 12.6583 5.45118 12.8536 5.64645C13.0488 5.84171 13.0488 6.15829 12.8536 6.35355L8.35355 10.8536C8.15829 11.0488 7.84171 11.0488 7.64645 10.8536L3.14645 6.35355C2.95118 6.15829 2.95118 5.84171 3.14645 5.64645Z"></path></svg>
+          </button>
+          <div id="approval-detail-panel" hidden><pre id="approval-detail" class="approval-detail"></pre></div>
+        </div>
       </section>
       <footer class="approval-actions">
         <p id="approval-feedback" class="approval-feedback" role="status" aria-live="polite" aria-atomic="true"></p>
-        <button id="approval-drop" class="button button-danger" type="button" hidden disabled>Deny all &amp; drop to L1</button>
+        <button id="approval-drop" class="approval-button approval-button-danger-ghost" type="button" hidden disabled>Deny all &amp; drop to L1</button>
         <span class="approval-spacer"></span>
-        <button id="approval-deny" class="button button-secondary" type="button" disabled>Deny</button>
-        <button id="approval-allow" class="button button-primary" type="button" disabled>Allow once</button>
+        <button id="approval-deny" class="approval-button approval-button-secondary" data-testid="approval-deny" type="button" disabled>Deny</button>
+        <button id="approval-allow" class="approval-button approval-button-primary approval-allow-button" type="button" disabled>Allow once</button>
+        <button id="approval-return" class="approval-button approval-button-primary" type="button" hidden>Return to approval center</button>
       </footer>
     </main>
     <script type="module" src="./src/approval.ts"></script>

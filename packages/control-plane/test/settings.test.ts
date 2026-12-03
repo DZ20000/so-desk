@@ -20,6 +20,20 @@ afterEach(async () => {
 });
 
 describe("control-plane settings recovery", () => {
+  it("retains only explicit narrow Hub selections and grants none to legacy settings", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scr-settings-hub-"));
+    cleanupPaths.push(root);
+    const settingsPath = join(root, "settings.json");
+    await writeFile(settingsPath, JSON.stringify({workspaceRoot:root,autoStart:false}));
+    expect((await readControlPlaneSettings(settingsPath)).skillHubs).toEqual([]);
+    await writeControlPlaneSettings(settingsPath, {...DEFAULT_CONTROL_PLANE_SETTINGS,
+      skillHubs:[{root:join(root,"chosen-hub"),client:"codex"}]});
+    expect((await readControlPlaneSettings(settingsPath)).skillHubs).toEqual([{root:join(root,"chosen-hub"),client:"codex"}]);
+    await writeFile(settingsPath, JSON.stringify({skillHubs:[{root:"relative/unselected",client:"codex"}]}));
+    expect((await readControlPlaneSettings(settingsPath)).skillHubs).toEqual([]);
+  });
+
+
   it("accepts one leading UTF-8 BOM without changing settings semantics", async () => {
     const root = await mkdtemp(join(tmpdir(), "scr-settings-bom-"));
     cleanupPaths.push(root);

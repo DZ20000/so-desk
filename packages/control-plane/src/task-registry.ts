@@ -1,16 +1,45 @@
+import type { DesktopTaskWorkspaceSearch } from "@sovereign/control-plane-contract";
+import { TaskParticipants } from "./task-participants.js";
+import { taskProjectLocation } from "./task-project-location.js";
+import { TaskExecutions, type NativeTaskTurnEvent } from "./task-executions.js";
+import { TaskOrganization } from "./task-organization.js";
+import { TaskMergedHistory } from "./task-merged-history.js";
+import { readTaskDetail, readTaskMessages } from "./task-history-reader.js";
+import { taskWorkspacePage } from "./task-workspace-pages.js";
+import { taskMcpQuery } from "./task-mcp-query.js";
+import { TaskOperatorInbox } from "./task-operator-inbox.js";
+import { TaskContinuationStore } from "./task-continuation-store.js";
+import { TaskRelatedConversations } from "./task-related-conversations.js";
+import { prepareReplyImages } from "./task-reply-images.js";
+import { TaskReplyStore, taskReplyBlocksSchema, replyImageIds } from "./task-reply.js";
+import { TaskUserMessages } from "./task-user-messages.js";
+import { TaskEvents } from "./task-events.js";
+import { taskMessagePage } from "./task-message-pages.js";
+import type { TaskEventsWaitInput } from "@sovereign/control-plane-contract";
 import { TaskStatementCache } from "./task-statement-cache.js";
+import { TaskContextSummaries } from "./task-context-summaries.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import { basename, resolve } from "node:path";
+import { TaskAttachmentStore } from "./task-attachment-store.js";
+import { appendTaskMessage } from "./task-message-writer.js";
+import { recordTaskBusinessActivity, taskBusinessActivityLabel, taskMessageActivityLabel } from "./task-business-activity.js";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  DesktopTaskArchiveFilter,
+  TaskListQuery,
+  TaskListPage,
+  DesktopTaskOrganizationCommand,
+  DesktopTaskOrganizationResult,
   DesktopTaskClaimInput,
   DesktopTaskCreateInput,
   DesktopTaskDetail,
+  DesktopTaskRelatedConversationInput,
+  DesktopTaskAttachmentReference,
+  DesktopTaskUserMessageWithAttachmentsInput,
   DesktopTaskHeartbeatInput,
   DesktopTaskHeartbeatResult,
   DesktopTaskInbox,
-  DesktopTaskListItem,
   DesktopTaskMessage,
   DesktopTaskMessageListInput,
   DesktopTaskMessageRole,
@@ -23,30 +52,20 @@ import type {
 import { RuntimeError } from "@sovereign/runtime-core";
 import { requireCurrentTaskAgent } from "./task-agent-ownership.js";
 import { TaskCoordinationStore } from "./task-coordination-store.js";
-import { taskCoordinationPendingProjection } from "./task-coordination-store-core.js";
-import { TaskMessageRetentionStore } from "./task-message-retention.js";
+import { taskRegistryProjection } from "./task-registry-projection.js";
+import { initializeTaskHistory } from "./task-history-migration.js";
 import {
   TaskSessionLeaseStore,
   taskSessionId,
-  taskSessionLeaseProjection,
 } from "./task-session-leases.js";
 import {
-  TASK_SCHEMA_VERSION,
-  TASK_INBOX_SCHEMA_VERSION,
   MAX_PROJECTS,
   MAX_TASKS_PER_PROJECT,
   MAX_TOTAL_TASKS,
   MAX_MESSAGES,
-  MAX_TOTAL_MESSAGES,
   TASK_MUTATION_MESSAGE_WINDOW,
   DEFAULT_TASK_SNAPSHOT_LIMIT,
-  MAX_TASK_SNAPSHOT_BYTES,
-  MAX_TASK_MESSAGE_PAGE_BYTES,
   MAX_TASK_DETAIL_BYTES,
-  DEFAULT_TASK_INBOX_TASK_LIMIT,
-  MAX_TASK_INBOX_TASK_LIMIT,
-  DEFAULT_TASK_INBOX_MESSAGE_LIMIT,
-  MAX_TASK_INBOX_MESSAGE_LIMIT,
   ACTIVE_TASK_STATUSES,
   ATTENTION_TASK_STATUSES,
   TERMINAL_TASK_STATUSES,
@@ -69,19 +88,12 @@ import {
   normalizeSteps,
   taskFromRow,
   compactPreview,
-  taskListItem,
-  projectPageSummary,
-  normalizedSnapshotOffset,
-  normalizedSnapshotLimit,
-  normalizedInboxLimit,
   messageFromRow,
-  boundedMessagePage,
   categoryFromTool,
 } from "./task-registry-model.js";
 import { initializeTaskRegistrySchema } from "./task-registry-schema.js";
 import {
   assertTaskTerminalExecutionSucceeded,
-  currentTaskProjectRoot as currentProjectRootForTaskSession,
   recordTaskToolExecutionCompletion,
   recordTaskToolExecutionStart,
   type TaskToolExecutionCompletionEvidence,
@@ -92,11 +104,21 @@ export type { TaskRegistryOptions, TaskActivityStartInput } from "./task-registr
 export type { TaskToolExecutionCompletionEvidence } from "./task-tool-execution-evidence.js";
 
 export class TaskRegistry {
+  readonly contextSummaries: TaskContextSummaries;
   readonly #database: DatabaseSync;
   readonly #statements: TaskStatementCache;
-  readonly #messageRetention: TaskMessageRetentionStore;
+  readonly #attachments: TaskAttachmentStore;
   readonly #sessionLeases: TaskSessionLeaseStore;
+  readonly #participants: TaskParticipants;
+  readonly #executions: TaskExecutions;
+  readonly #operatorInbox: TaskOperatorInbox;
+  readonly #organization: TaskOrganization;
+  readonly #history: TaskMergedHistory;
   readonly #coordinationStore: TaskCoordinationStore;
+  readonly #events: TaskEvents;
+  readonly #continuations: TaskContinuationStore;
+  readonly #relatedConversations: TaskRelatedConversations;
+  readonly #userMessages: TaskUserMessages;
   readonly #onChanged: (() => void) | undefined;
   #closed = false;
   #revision = 0;
@@ -105,16 +127,43 @@ export class TaskRegistry {
     this.#onChanged = options.onChanged;
     this.#database = new DatabaseSync(resolve(options.databasePath));
     this.#statements = new TaskStatementCache(this.#database);
+    this.#operatorInbox = new TaskOperatorInbox(this.#statements);
     try {
       initializeTaskRegistrySchema(this.#database);
-      this.#messageRetention = new TaskMessageRetentionStore(this.#database, {
-        perTask: MAX_MESSAGES,
-        total: MAX_TOTAL_MESSAGES,
+      this.#relatedConversations = new TaskRelatedConversations(this.#database, this.#statements);
+      this.#transaction(() => this.#relatedConversations.backfillVerifiedNotes());
+      this.#attachments = new TaskAttachmentStore(this.#database, taskId => this.requiredTask(taskId));
+      initializeTaskHistory(this.#database);
+      this.#history = new TaskMergedHistory(this.#statements);
+      this.#sessionLeases = new TaskSessionLeaseStore(this.#database, { isParticipantAuthorized: input => this.#participants.isGrantedIdentity(input) });
+      this.#participants = new TaskParticipants(this.#database, this.#sessionLeases, {
+        task: id => this.requiredTask(id), transaction: action => this.#transaction(action), changed: () => this.#changed(),
+        audit: (id, content, now) => { this.#appendMessage(id, "system", content, null, null, now); },
       });
-      this.#sessionLeases = new TaskSessionLeaseStore(this.#database);
+      this.#executions = new TaskExecutions(this.#database, this.#sessionLeases);
+      this.contextSummaries = new TaskContextSummaries(this.#database, this.#sessionLeases, () => this.#changed());
       this.#coordinationStore = new TaskCoordinationStore(this.#database, {
         onChanged: () => this.#changed(),
         sessionLeases: this.#sessionLeases,
+        resolveAttachments: (id, ids, principal) => this.#attachments.publishedReferences(id, ids, principal),
+      });
+      this.#events = new TaskEvents(this.#database, (id, principal) => this.taskForPrincipal(id, principal));
+      this.#continuations = new TaskContinuationStore(this.#database, id => this.requiredTask(id), () => this.#changed(), this.#relatedConversations);
+      this.#userMessages = new TaskUserMessages({
+        task: id => this.requiredTask(id), transaction: action => this.#transaction(action),
+        append: (id, content, now, attachments, requestId) => this.#appendMessage(id, "user", content, null, null, now, attachments, requestId),
+        touchProject: (id, now) => this.#touchProject(id, now), changed: () => this.#changed(),
+        message: (id, messageId) => this.#history.message(id, messageId),
+        detail: (id, limit) => this.detail(id, limit), attachments: this.#attachments, continuation: this.#continuations,
+        replies: new TaskReplyStore(this.#database, (id, source) => this.#history.includes(id, source)),
+      });
+      this.#organization = new TaskOrganization(this.#statements, {
+        history: this.#history,
+        appendMergeContext: (source, target, now) => { this.#appendMessage(target.id, "system",
+          "Merged Task context:\n" + JSON.stringify({ taskId: source.id, title: source.title, summary: source.summary,
+            currentStep: source.currentStep, progress: source.progress, steps: source.steps, agent: source.agent }, null, 2), null, null, now); },
+        task: id => this.requiredTask(id), transaction: action => this.#transaction(action),
+        changed: () => this.#changed(), touchProject: (id, now) => this.#touchProject(id, now),
       });
     } catch (error) {
       try {
@@ -126,6 +175,19 @@ export class TaskRegistry {
       throw error;
     }
   }
+
+  get eventWaiterCount(): number { return this.#events.waiterCount; }
+  waitForEvents(input: TaskEventsWaitInput, principalId: string, signal?: AbortSignal) {
+    return this.#events.wait(input, principalId, signal);
+  }
+
+  organizeTasks(input: DesktopTaskOrganizationCommand, hasActiveWork: (taskId: string) => boolean = () => false): DesktopTaskOrganizationResult {
+    return this.#organization.run(input, hasActiveWork);
+  }
+
+  attachmentStore(): TaskAttachmentStore { return this.#attachments; }
+  participantStore(): TaskParticipants { return this.#participants; }
+  continuationStore(): TaskContinuationStore { return this.#continuations; }
 
   coordinationStore(): TaskCoordinationStore { return this.#coordinationStore; }
   coordinationInbox(...args: Parameters<TaskCoordinationStore["operatorInboxForTask"]>) { return this.#coordinationStore.operatorInboxForTask(...args); }
@@ -140,6 +202,7 @@ export class TaskRegistry {
         sessionId,
         observedAt,
       );
+      this.#executions.touchActiveSession(normalizedPrincipal, sessionId, observedAt ?? isoNow());
     });
     if (touched.length > 0) this.#changed();
     return touched;
@@ -162,15 +225,24 @@ export class TaskRegistry {
         observedAt: now,
         reason: normalizedReason,
       });
+      this.#executions.closeSession(normalizedPrincipal, sessionId, now);
+      closed = [...new Set([...closed, ...this.#participants.closeSession(normalizedPrincipal, sessionId, now)])];
     });
     if (closed.length > 0) this.#changed();
     return closed;
   }
 
-  currentTaskProjectRoot(principalId: string, sessionId: string, observedAt = isoNow()): string | null { return currentProjectRootForTaskSession(this.#database, this.#sessionLeases, principalId, sessionId, observedAt); }
 
   sweepExpiredSessionLeases(observedAt = isoNow()): readonly string[] {
+    if (this.#executions.sweep(observedAt)) this.#changed();
     return this.#sessionLeases.expiredOwnedTasks(observedAt);
+  }
+
+  /** Host-only entry point: heartbeat and Task tools cannot manufacture native turn evidence. */
+  observeNativeTaskTurn(event: NativeTaskTurnEvent, principalId: string, sessionId: string): void {
+    const task = this.taskForPrincipal(event.taskId, principalId);
+    this.#transaction(() => this.#executions.nativeTurn(task, sessionId, event));
+    this.#changed();
   }
 
   #touchTaskSession(
@@ -185,6 +257,7 @@ export class TaskRegistry {
     ) {
       return;
     }
+    this.#participants.assertOwnerTransport(task.id, { principalId: task.agent.principalId, sessionId });
     const normalizedSessionId = taskSessionId(
       sessionId,
       task.id,
@@ -244,6 +317,8 @@ export class TaskRegistry {
     if (this.#closed) {
       return;
     }
+    this.#executions.close(isoNow());
+    this.#events.close();
     try {
       this.#database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch {
@@ -343,11 +418,7 @@ export class TaskRegistry {
     sessionId?: string | null,
   ): DesktopTaskSummary {
     const normalizedPrincipalId = requiredText(principalId, "Principal id", 160);
-    const projectRoot = assertProjectWithinWorkspace(
-      input.projectRoot ?? defaultProjectRoot,
-      defaultProjectRoot,
-      true,
-    );
+    const { projectRoot, executionRoot } = taskProjectLocation(input.projectRoot, defaultProjectRoot);
     const requestedProjectName = boundedText(
       input.projectName,
       "Project name",
@@ -407,18 +478,20 @@ export class TaskRegistry {
             input.agentName,
             "Task creation replay",
           );
+          const now = isoNow();
           if (
             source !== "inferred" ||
             (sessionId !== null && sessionId !== undefined)
           ) {
-            this.#touchTaskSession(task, sessionId, isoNow());
+            this.#touchTaskSession(task, sessionId, now);
           }
+          this.#relatedConversations.record(task.id, input.relatedConversation, now);
           return { created: false as const, taskId: task.id };
         }
       }
 
       const totalTaskCount = this.#statements
-        .prepare("SELECT COUNT(*) AS count FROM tasks")
+        .prepare("SELECT COUNT(*) AS count FROM tasks WHERE archived_at IS NULL")
         .get() as { readonly count: number };
       if (totalTaskCount.count >= MAX_TOTAL_TASKS) {
         throw new RuntimeError(
@@ -429,7 +502,7 @@ export class TaskRegistry {
       }
       if (existingProject !== undefined) {
         const taskCount = this.#statements
-          .prepare("SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?")
+          .prepare("SELECT COUNT(*) AS count FROM tasks WHERE project_id = ? AND archived_at IS NULL")
           .get(existingProject.id) as { readonly count: number };
         if (taskCount.count >= MAX_TASKS_PER_PROJECT) {
           throw new RuntimeError(
@@ -449,17 +522,18 @@ export class TaskRegistry {
         .prepare(
           `
         INSERT INTO tasks(
-          id, project_id, idempotency_key, title, category, status, source, summary,
+          id, project_id, execution_root, idempotency_key, title, category, status, source, summary,
           current_step, progress_current, progress_total, progress_label, steps_json,
           agent_id, agent_name, principal_id, last_heartbeat_at,
           last_activity_label, last_activity_at, agent_ack_sequence,
           created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?)
       `,
         )
         .run(
           taskId,
           project.id,
+          executionRoot,
           idempotencyKey,
           title,
           category,
@@ -479,6 +553,7 @@ export class TaskRegistry {
           now,
           TERMINAL_TASK_STATUSES.has(status) ? now : null,
         );
+      this.#relatedConversations.record(taskId, input.relatedConversation, now);
       this.#touchProject(project.id, now);
       this.#appendMessage(
         taskId,
@@ -488,6 +563,7 @@ export class TaskRegistry {
         null,
         now,
       );
+      recordTaskBusinessActivity(this.#statements, taskId, now, "Task created");
       if (
         source !== "inferred" ||
         (sessionId !== null && sessionId !== undefined)
@@ -554,6 +630,10 @@ export class TaskRegistry {
       input.steps === undefined
         ? JSON.stringify(current.steps)
         : JSON.stringify(normalizeSteps(input.steps));
+    const completedAt = TERMINAL_TASK_STATUSES.has(status) ? (current.completedAt ?? now) : null;
+    const activity = taskBusinessActivityLabel(current, {
+      title, category, status, summary, currentStep, progress: { ...progress, label: progressLabel }, stepsJson, completedAt,
+    });
 
     this.#transaction(() => {
       if (status === "succeeded") assertTaskTerminalExecutionSucceeded(this.#database, current.id);
@@ -564,8 +644,8 @@ export class TaskRegistry {
         UPDATE tasks SET
           title = ?, category = ?, status = ?, summary = ?, current_step = ?,
           progress_current = ?, progress_total = ?, progress_label = ?, steps_json = ?,
-          updated_at = ?, completed_at = ?
-        WHERE id = ? AND principal_id = ? AND agent_id = ?
+          updated_at = CASE WHEN ? THEN ? ELSE updated_at END, completed_at = ?
+        WHERE id = ? AND principal_id = ? AND agent_id = ? AND archived_at IS NULL
       `,
         )
         .run(
@@ -578,10 +658,9 @@ export class TaskRegistry {
           progress.total,
           progressLabel,
           stepsJson,
+          activity === null ? 0 : 1,
           now,
-          TERMINAL_TASK_STATUSES.has(status)
-            ? (current.completedAt ?? now)
-            : null,
+          completedAt,
           input.taskId,
           normalizedPrincipalId,
           input.agentId,
@@ -593,7 +672,7 @@ export class TaskRegistry {
           409,
         );
       }
-      this.#touchProject(current.projectId, now);
+      this.#executions.status(current.id, status, now);
       if (status !== current.status) {
         this.#appendMessage(
           input.taskId,
@@ -604,6 +683,10 @@ export class TaskRegistry {
           now,
         );
       }
+      if (activity !== null) {
+        recordTaskBusinessActivity(this.#statements, current.id, now, activity);
+        this.#touchProject(current.projectId, now);
+      }
     });
     this.#changed();
     return this.requiredTask(input.taskId);
@@ -612,6 +695,7 @@ export class TaskRegistry {
   unassignTask(
     input: DesktopTaskUnassignInput,
     principalId: string,
+    sessionId?: string | null,
   ): DesktopTaskSummary {
     const normalizedPrincipalId = requiredText(
       principalId,
@@ -620,6 +704,7 @@ export class TaskRegistry {
     );
     const current = this.requiredTask(input.taskId);
     this.#assertPrincipalCanMutate(current, normalizedPrincipalId);
+    this.#participants.assertOwnerTransport(current.id, { principalId: normalizedPrincipalId, sessionId });
     requireCurrentTaskAgent(
       current,
       normalizedPrincipalId,
@@ -639,21 +724,23 @@ export class TaskRegistry {
     }
     const now = isoNow();
     this.#transaction(() => {
+      this.#participants.ownerChanged(current.id, now);
       if (current.agent.id !== null && current.agent.principalId !== null) {
-        this.#sessionLeases.closeTaskOwner(
+        this.#sessionLeases.closeTaskAgent(
           current.id,
           current.agent.id,
           current.agent.principalId,
           "Task owner explicitly unassigned.",
           now,
         );
+        this.#executions.ownerChanged(current.id, now);
       }
       const update = this.#statements
         .prepare(
           `
         UPDATE tasks
         SET agent_id = NULL, agent_name = NULL, last_heartbeat_at = NULL, updated_at = ?
-        WHERE id = ? AND principal_id = ? AND agent_id = ?
+        WHERE id = ? AND principal_id = ? AND agent_id = ? AND archived_at IS NULL
       `,
         )
         .run(now, input.taskId, normalizedPrincipalId, input.agentId);
@@ -673,6 +760,7 @@ export class TaskRegistry {
         null,
         now,
       );
+      recordTaskBusinessActivity(this.#statements, input.taskId, now, "Task Agent unassigned");
     });
     this.#changed();
     return this.requiredTask(input.taskId);
@@ -727,6 +815,7 @@ export class TaskRegistry {
         );
       }
       const now = isoNow();
+      this.#relatedConversations.record(current.id, input.relatedConversation, now);
       if (
         current.agent.id === nextAgentId &&
         current.agent.name === nextAgentName
@@ -739,14 +828,16 @@ export class TaskRegistry {
         current.agent.principalId !== null &&
         current.agent.id !== nextAgentId
       ) {
-        this.#sessionLeases.closeTaskOwner(
+        this.#sessionLeases.closeTaskAgent(
           current.id,
           current.agent.id,
           current.agent.principalId,
           "Task ownership explicitly changed.",
           now,
         );
+        this.#executions.ownerChanged(current.id, now);
       }
+      this.#participants.ownerChanged(current.id, now);
       const update = this.#statements
         .prepare(
           `
@@ -784,6 +875,7 @@ export class TaskRegistry {
         null,
         now,
       );
+      recordTaskBusinessActivity(this.#statements, input.taskId, now, "Task ownership changed");
       return this.requiredTask(input.taskId);
     });
     this.#changed();
@@ -839,6 +931,9 @@ export class TaskRegistry {
             "Progress label",
             240,
           ) || null;
+    const completedAt = TERMINAL_TASK_STATUSES.has(status) ? (current.completedAt ?? now) : null;
+    const activity = taskBusinessActivityLabel(current, { status, currentStep, progress: { ...progress, label: progressLabel }, completedAt });
+    const businessChanged = activity !== null;
     const nextAck = this.#transaction(() => {
       this.#touchTaskSession(current, sessionId, now);
       const currentAck = this.#statements
@@ -862,14 +957,16 @@ export class TaskRegistry {
               currentAck.maximum_message_sequence,
               Math.max(currentAck.agent_ack_sequence, acknowledgeThrough),
             );
+      // Lease renewal and ACK remain observable without becoming a business recency update.
       const update = this.#statements
         .prepare(
           `
         UPDATE tasks SET
           status = ?, current_step = ?, progress_current = ?, progress_total = ?,
           progress_label = ?, agent_id = ?, agent_name = ?, principal_id = ?,
-          last_heartbeat_at = ?, agent_ack_sequence = ?, updated_at = ?, completed_at = ?
-        WHERE id = ? AND principal_id = ? AND agent_id = ?
+          last_heartbeat_at = ?, agent_ack_sequence = ?,
+          updated_at = CASE WHEN ? THEN ? ELSE updated_at END, completed_at = ?
+        WHERE id = ? AND principal_id = ? AND agent_id = ? AND archived_at IS NULL
       `,
         )
         .run(
@@ -883,10 +980,9 @@ export class TaskRegistry {
           normalizedPrincipalId,
           now,
           acknowledgedSequence,
+          businessChanged ? 1 : 0,
           now,
-          TERMINAL_TASK_STATUSES.has(status)
-            ? (current.completedAt ?? now)
-            : null,
+          completedAt,
           input.taskId,
           normalizedPrincipalId,
           agentId,
@@ -898,6 +994,8 @@ export class TaskRegistry {
           409,
         );
       }
+      this.#executions.status(current.id, status, now);
+      this.#relatedConversations.record(current.id, input.relatedConversation, now);
       if (acknowledgedSequence > currentAck.agent_ack_sequence) {
         this.#statements
           .prepare(
@@ -909,7 +1007,10 @@ export class TaskRegistry {
           )
           .run(now, input.taskId, acknowledgedSequence);
       }
-      this.#touchProject(current.projectId, now);
+      if (activity !== null) {
+        recordTaskBusinessActivity(this.#statements, current.id, now, activity);
+        this.#touchProject(current.projectId, now);
+      }
       return acknowledgedSequence;
     });
     this.#changed();
@@ -944,145 +1045,40 @@ export class TaskRegistry {
     return result;
   }
 
-  inboxForPrincipal(
-    principalId: string,
-    taskLimitValue?: number,
-    messageLimitValue?: number,
-  ): DesktopTaskInbox {
-    const normalizedPrincipal = requiredText(principalId, "Principal id", 160);
-    const taskLimit = normalizedInboxLimit(
-      taskLimitValue,
-      DEFAULT_TASK_INBOX_TASK_LIMIT,
-      MAX_TASK_INBOX_TASK_LIMIT,
-      "Task inbox task limit",
-    );
-    const messageLimit = normalizedInboxLimit(
-      messageLimitValue,
-      DEFAULT_TASK_INBOX_MESSAGE_LIMIT,
-      MAX_TASK_INBOX_MESSAGE_LIMIT,
-      "Task inbox message limit",
-    );
-    const rows = this.#statements
-      .prepare(
-        `
-      SELECT t.*, p.name AS project_name, p.root AS project_root,
-        (SELECT COUNT(*) FROM task_messages m WHERE m.task_id = t.id) AS message_count,
-        (SELECT COUNT(*) FROM task_messages m
-           WHERE m.task_id = t.id AND m.role = 'user' AND m.sequence > t.agent_ack_sequence
-        ) AS unread_user_message_count,
-        ${taskCoordinationPendingProjection("t")},
-        ${taskSessionLeaseProjection("t")}
-      FROM tasks t
-      JOIN task_projects p ON p.id = t.project_id
-      WHERE t.principal_id = ?
-        AND EXISTS (
-          SELECT 1 FROM task_messages m
-          WHERE m.task_id = t.id AND m.role = 'user' AND m.sequence > t.agent_ack_sequence
-        )
-      ORDER BY
-        CASE t.status
-          WHEN 'running' THEN 0
-          WHEN 'planning' THEN 1
-          WHEN 'queued' THEN 2
-          WHEN 'waiting-user' THEN 3
-          WHEN 'blocked' THEN 4
-          ELSE 5
-        END,
-        t.updated_at DESC
-      LIMIT ?
-    `,
-      )
-      .all(
-        isoNow(),
-        normalizedPrincipal,
-        MAX_TOTAL_TASKS,
-      ) as unknown as TaskRow[];
-    const eligible = rows.map(taskFromRow);
-    const selected = eligible.slice(0, taskLimit);
-    let entries = selected.map((task) => ({
-      projectId: task.projectId,
-      projectName: task.projectName,
-      projectRoot: task.projectRoot,
-      task: taskListItem(task),
-      pendingUserMessages: this.#pendingUserMessages(
-        task.id,
-        this.#taskRow(task.id)?.agent_ack_sequence ?? 0,
-        messageLimit,
-      ),
-    }));
-    let truncated =
-      eligible.length > selected.length ||
-      entries.some(
-        (entry) =>
-          entry.task.unreadUserMessageCount > entry.pendingUserMessages.length,
-      );
-    const totalPendingUserMessageCount = eligible.reduce(
-      (total, task) => total + task.unreadUserMessageCount,
-      0,
-    );
-    const build = (): DesktopTaskInbox => ({
-      schemaVersion: TASK_INBOX_SCHEMA_VERSION,
-      generatedAt: isoNow(),
-      totalPendingUserMessageCount,
-      totalTaskCount: eligible.length,
-      truncated,
-      entries,
-    });
-    let inbox = build();
-    while (
-      entries.length > 1 &&
-      Buffer.byteLength(JSON.stringify(inbox, null, 2), "utf8") >
-        MAX_TASK_DETAIL_BYTES
-    ) {
-      entries = entries.slice(0, entries.length - 1);
-      truncated = true;
-      inbox = build();
-    }
-    while (
-      entries.length === 1 &&
-      entries[0]!.pendingUserMessages.length > 1 &&
-      Buffer.byteLength(JSON.stringify(inbox, null, 2), "utf8") >
-        MAX_TASK_DETAIL_BYTES
-    ) {
-      const entry = entries[0]!;
-      entries = [
-        {
-          ...entry,
-          pendingUserMessages: entry.pendingUserMessages.slice(
-            0,
-            Math.max(1, Math.floor(entry.pendingUserMessages.length / 2)),
-          ),
-        },
-      ];
-      truncated = true;
-      inbox = build();
-    }
-    if (
-      Buffer.byteLength(JSON.stringify(inbox, null, 2), "utf8") >
-      MAX_TASK_DETAIL_BYTES
-    ) {
-      throw new RuntimeError(
-        "POLICY_DENIED",
-        "One task inbox entry exceeds the bounded control-plane size.",
-        409,
-      );
-    }
-    return inbox;
+  inboxForPrincipal(principalId: string, taskLimit?: number, messageLimit?: number): DesktopTaskInbox {
+    return this.#operatorInbox.forPrincipal(principalId, taskLimit, messageLimit);
   }
 
-  addUserMessage(taskId: string, content: string): DesktopTaskDetail {
-    const task = this.requiredTask(taskId);
-    const message = requiredText(content, "Message", 8_000);
-    const now = isoNow();
-    this.#transaction(() => {
-      this.#appendMessage(taskId, "user", message, null, null, now);
-      this.#statements
-        .prepare("UPDATE tasks SET updated_at = ? WHERE id = ?")
-        .run(now, taskId);
-      this.#touchProject(task.projectId, now);
+  inboxForSession(principalId: string, sessionId: string, workspaceRoot: string, messageLimit?: number,
+    fits?: (inbox: unknown) => boolean): DesktopTaskInbox | null {
+    return this.#operatorInbox.forSession(principalId, sessionId, workspaceRoot, messageLimit, fits);
+  }
+
+  /** Trusted local operator metadata; does not act as the Task's Agent or renew its session. */
+  registerRelatedConversation(taskId: string, input: DesktopTaskRelatedConversationInput) {
+    const links = this.#transaction(() => {
+      this.requiredTask(taskId);
+      this.#relatedConversations.record(taskId, input, isoNow());
+      return this.#relatedConversations.list(taskId);
     });
     this.#changed();
-    return this.detail(taskId, TASK_MUTATION_MESSAGE_WINDOW);
+    return links;
+  }
+
+  addUserMessage(taskId: string, content: string): DesktopTaskDetail { return this.#userMessages.add(taskId, content); }
+  addUserMessageWithAttachments(input: DesktopTaskUserMessageWithAttachmentsInput): Promise<DesktopTaskDetail> {
+    return this.#userMessages.withAttachments(input);
+  }
+
+  async addAgentReply(taskId: string, content: string, agentId: string, agentName: string | undefined, principalId: string, sessionId: string | null | undefined, workspaceRoot: string, input: import("./task-reply.js").TaskReplyInput): Promise<DesktopTaskDetail> {
+    const blocks = taskReplyBlocksSchema.safeParse(input);
+    if (blocks.success)
+      return this.addAgentMessage(taskId, content, "assistant", agentId, agentName, principalId, sessionId, blocks.data);
+    const task = this.requiredTask(taskId);
+    this.#participants.author(task, agentId, agentName, { principalId, sessionId });
+    const reply = await prepareReplyImages(this.#attachments, taskId, workspaceRoot, input);
+    try { return this.addAgentMessage(taskId, content, "assistant", agentId, agentName, principalId, sessionId, reply.blocks, reply.prepared); }
+    catch (error) { this.#attachments.discardPrepared(reply.prepared); throw error; }
   }
 
   addAgentMessage(
@@ -1093,33 +1089,27 @@ export class TaskRegistry {
     agentName: string | undefined,
     principalId: string,
     sessionId?: string | null,
+    blocks?: readonly import("@sovereign/control-plane-contract").TaskReplyBlock[],
+    preparedImages: readonly string[] = [],
   ): DesktopTaskDetail {
     const normalizedPrincipalId = requiredText(principalId, "Principal id", 160);
     const normalizedAgentId = requiredText(agentId, "Agent id", 128);
+    const initialAuthor = this.#participants.author(this.requiredTask(taskId), normalizedAgentId, agentName, { principalId: normalizedPrincipalId, sessionId });
+    if (initialAuthor.participantId !== null && (role !== "assistant" || content.startsWith("SOVEREIGN_TASK_CONTEXT_SUMMARY")))
+      throw new RuntimeError("POLICY_DENIED", "Contributors may send assistant replies; system records and stage-summary ownership remain with the Task owner.", 403);
+    if (initialAuthor.participantId === null && this.contextSummaries.submitMessage(taskId, content, normalizedAgentId, normalizedPrincipalId, sessionId ?? null, blocks !== undefined)) return this.detail(taskId, TASK_MUTATION_MESSAGE_WINDOW);
     const message = requiredText(content, "Message", 8_000);
+    const replyBlocks = blocks === undefined ? undefined : taskReplyBlocksSchema.parse(blocks);
     this.#transaction(() => {
       const task = this.requiredTask(taskId);
-      this.#assertPrincipalCanMutate(task, normalizedPrincipalId);
-      const normalizedAgentName = requireCurrentTaskAgent(
-        task,
-        normalizedPrincipalId,
-        normalizedAgentId,
-        agentName,
-        "Task message",
-      );
-      const now = isoNow();
-      this.#observeTaskSession(task, sessionId, now, true);
-      this.#appendMessage(
-        taskId,
-        role,
-        message,
-        normalizedAgentId,
-        normalizedAgentName,
-        now,
-      );
-      this.#statements
-        .prepare("UPDATE tasks SET updated_at = ? WHERE id = ?")
-        .run(now, taskId);
+      const author = this.#participants.author(task, normalizedAgentId, agentName, { principalId: normalizedPrincipalId, sessionId });
+      const normalizedAgentName = author.agentName, now = isoNow();
+      if (author.participantId === null) this.#observeTaskSession(task, sessionId, now, true);
+      else this.#sessionLeases.renewTask({ taskId, principalId: normalizedPrincipalId, sessionId: sessionId!, agentId: normalizedAgentId, observedAt: now });
+      const images = replyImageIds(replyBlocks ?? []);
+      const references = this.#attachments.replyReferences(taskId, images, task.agent.principalId!, preparedImages);
+      const saved = this.#appendMessage(taskId, role, message, normalizedAgentId, normalizedAgentName, now, references, undefined, replyBlocks);
+      this.#attachments.publish(saved.id, taskId, images);
       this.#touchProject(task.projectId, now);
     });
     this.#changed();
@@ -1133,77 +1123,32 @@ export class TaskRegistry {
     const afterSequence =
       messageSequenceValue(input.afterSequence, "After sequence") ?? 0;
     const limit = Math.max(1, Math.min(input.limit ?? 100, MAX_MESSAGES));
-    const messages = (
-      this.#statements
-        .prepare(
-          `
-      SELECT id, task_id, sequence, role, agent_id, agent_name, content, created_at, acknowledged_at
-      FROM task_messages
-      WHERE task_id = ? AND sequence > ?
-      ORDER BY sequence ASC
-      LIMIT ?
-    `,
-        )
-        .all(input.taskId, afterSequence, limit) as unknown as MessageRow[]
-    ).map(messageFromRow);
-    return boundedMessagePage(messages, MAX_TASK_MESSAGE_PAGE_BYTES);
+    return taskMessagePage(this.#statements, input.taskId, afterSequence, limit);
   }
 
-  detail(taskId: string, messageLimit = 200, beforeSequence?: number): DesktopTaskDetail {
-    const task = this.requiredTask(taskId);
-    const before = messageSequenceValue(beforeSequence, "Before sequence");
-    if (before === 0) throw new RuntimeError("INVALID_INPUT", "Before sequence must be positive.", 400);
-    const limit = Math.max(1, Math.min(messageLimit, MAX_MESSAGES));
-    const latest = (
-      this.#statements
-        .prepare(
-          `
-      SELECT id, task_id, sequence, role, agent_id, agent_name, content, created_at, acknowledged_at
-      FROM task_messages
-      WHERE task_id = ? AND (? IS NULL OR sequence < ?)
-      ORDER BY sequence DESC
-      LIMIT ?
-    `,
-        )
-        .all(taskId, before, before, limit) as unknown as MessageRow[]
-    )
-      .map(messageFromRow)
-      .reverse();
-    let messages: readonly DesktopTaskMessage[] = latest;
-    let detail: DesktopTaskDetail;
-    while (true) {
-      detail = {
-        task,
-        messages,
-        messagesTruncated: task.messageCount > messages.length,
-        oldestMessageSequence: messages[0]?.sequence ?? null,
-        newestMessageSequence: messages.at(-1)?.sequence ?? null,
-      };
-      if (
-        Buffer.byteLength(JSON.stringify(detail, null, 2), "utf8") <=
-        MAX_TASK_DETAIL_BYTES
-      ) {
-        return detail;
-      }
-      if (messages.length <= 1) {
-        throw new RuntimeError(
-          "POLICY_DENIED",
-          "One task detail response exceeds the bounded control-plane size.",
-          409,
-        );
-      }
-      messages = boundedMessagePage(
-        messages,
-        Math.max(1, Math.floor(MAX_TASK_DETAIL_BYTES / 2)),
-        true,
-      );
+  /** Trusted workbench reads remain bound to the main Task and its exact current merge relation. */
+  taskHistorySource(taskId: string, sourceTaskId: string): DesktopTaskSummary {
+    const task = this.requiredTask(taskId), source = this.requiredTask(sourceTaskId);
+    if (task.agent.principalId !== source.agent.principalId || !this.#history.includes(taskId, sourceTaskId)) {
+      throw new RuntimeError("POLICY_DENIED", "This source does not belong to the Task's current authorized merged history.", 403);
     }
+    return source;
+  }
+
+  readMessagePage(input: DesktopTaskMessageListInput) {
+    this.requiredTask(input.taskId);
+    return readTaskMessages(this.#statements, this.#history, input);
+  }
+
+  detail(taskId: string, messageLimit = 200, beforeSequence?: number | string): DesktopTaskDetail {
+    return readTaskDetail(this.#statements, this.requiredTask(taskId), this.#history, this.contextSummaries,
+      id => this.#relatedConversations.list(id), messageLimit, beforeSequence, this.#participants.snapshot(taskId));
   }
 
   taskForWorkspace(taskId: string, workspaceRoot: string): DesktopTaskSummary {
-    const task = this.requiredTask(taskId);
-    assertProjectWithinWorkspace(task.projectRoot, workspaceRoot);
-    return task;
+    const row = this.#requireTaskRow(taskId);
+    assertProjectWithinWorkspace(row.execution_root ?? row.project_root, workspaceRoot);
+    return taskFromRow(row);
   }
 
   detailForWorkspace(
@@ -1231,65 +1176,79 @@ export class TaskRegistry {
     return task;
   }
 
+  taskForReader(taskId: string, principalId: string, sessionId?: string | null): DesktopTaskSummary {
+    const task = this.requiredTask(taskId);
+    this.#participants.assertReader(task, { principalId, sessionId });
+    return task;
+  }
+
+  /** Resolve only this grant root and its exact current merged sources; never expose an owner principal as a general read credential. */
+  async readSharedTaskAttachment(taskId: string, attachmentId: string, principalId: string, sessionId: string | null | undefined,
+    sourceTaskId: string | undefined, kind: "image" | "text", offsetBytes?: number, maxBytes?: number) {
+    const access = () => {
+      const root = this.taskForReader(taskId, principalId, sessionId);
+      const source = sourceTaskId === undefined || sourceTaskId === taskId ? root : this.taskHistorySource(root.id, sourceTaskId);
+      if (source.agent.principalId === null) throw new RuntimeError("POLICY_DENIED", "This shared file has no current principal.", 403);
+      return { taskId: source.id, principalId: source.agent.principalId };
+    };
+    const source = access();
+    const value = kind === "image" ? await this.#attachments.readImage(source.taskId, attachmentId, source.principalId)
+      : await this.#attachments.readText(source.taskId, attachmentId, source.principalId, offsetBytes, maxBytes);
+    const current = access();
+    if (source.taskId !== current.taskId || source.principalId !== current.principalId) throw new RuntimeError("POLICY_DENIED", "Task file authorization changed during the read.", 403);
+    return value;
+  }
+
   detailForPrincipal(
     taskId: string,
     principalId: string,
     messageLimit = 200,
+    beforeCursor?: string,
+    sessionId?: string | null,
   ): DesktopTaskDetail {
-    this.taskForPrincipal(taskId, principalId);
-    return this.detail(taskId, messageLimit);
+    this.taskForReader(taskId, principalId, sessionId);
+    return this.detail(taskId, messageLimit, beforeCursor);
   }
 
   snapshotForWorkspace(
-    workspaceRoot: string,
-    offset = 0,
-    limit = DEFAULT_TASK_SNAPSHOT_LIMIT,
+    workspaceRoot: string, offset = 0, limit = DEFAULT_TASK_SNAPSHOT_LIMIT,
+    archiveFilter?: DesktopTaskArchiveFilter, search?: DesktopTaskWorkspaceSearch,
   ): DesktopTaskWorkspaceSnapshot {
-    return this.#snapshotPage(
-      (project) => projectWithinWorkspace(project.root, workspaceRoot),
-      () => true,
-      offset,
-      limit,
-    );
+    return taskWorkspacePage(this.#statements, this.#revision, {
+      cursorScope: workspaceRoot, projectMatches: project => projectWithinWorkspace(project.root, workspaceRoot),
+    }, offset, limit, archiveFilter, search);
+  }
+
+  queryForPrincipal(principalId: string, input: TaskListQuery = {}): TaskListPage {
+    return taskMcpQuery(this.#statements, this.#revision, principalId, input);
   }
 
   snapshotForPrincipal(
-    principalId: string,
-    offset = 0,
-    limit = DEFAULT_TASK_SNAPSHOT_LIMIT,
+    principalId: string, offset = 0, limit = DEFAULT_TASK_SNAPSHOT_LIMIT,
+    archiveFilter?: DesktopTaskArchiveFilter,
   ): DesktopTaskWorkspaceSnapshot {
-    const normalizedPrincipalId = requiredText(
-      principalId,
-      "Principal id",
-      160,
-    );
-    return this.#snapshotPage(
-      () => true,
-      (task) => task.agent.principalId === normalizedPrincipalId,
-      offset,
-      limit,
-    );
+    return taskWorkspacePage(this.#statements, this.#revision, {
+      principalId: requiredText(principalId, "Principal id", 160),
+    }, offset, limit, archiveFilter);
   }
 
   snapshot(
-    offset = 0,
-    limit = DEFAULT_TASK_SNAPSHOT_LIMIT,
+    offset = 0, limit = DEFAULT_TASK_SNAPSHOT_LIMIT, archiveFilter?: DesktopTaskArchiveFilter, search?: DesktopTaskWorkspaceSearch,
   ): DesktopTaskWorkspaceSnapshot {
-    return this.#snapshotPage(
-      () => true,
-      () => true,
-      offset,
-      limit,
-    );
+    return taskWorkspacePage(this.#statements, this.#revision, {}, offset, limit, archiveFilter, search);
   }
 
   requiredTask(taskId: string): DesktopTaskSummary {
+    return taskFromRow(this.#requireTaskRow(taskId));
+  }
+
+  #requireTaskRow(taskId: string): TaskRow {
     const id = requiredText(taskId, "Task id", 128);
     const row = this.#taskRow(id);
     if (row === undefined) {
       throw new RuntimeError("TASK_NOT_FOUND", `Unknown task: ${id}`, 404);
     }
-    return taskFromRow(row);
+    return row;
   }
 
   attachActivity(input: TaskActivityStartInput): DesktopTaskSummary {
@@ -1310,12 +1269,7 @@ export class TaskRegistry {
       .prepare(
         `
       SELECT t.*, p.name AS project_name, p.root AS project_root,
-        (SELECT COUNT(*) FROM task_messages m WHERE m.task_id = t.id) AS message_count,
-        (SELECT COUNT(*) FROM task_messages m
-           WHERE m.task_id = t.id AND m.role = 'user' AND m.sequence > t.agent_ack_sequence
-        ) AS unread_user_message_count,
-        ${taskCoordinationPendingProjection("t")},
-        ${taskSessionLeaseProjection("t")}
+        ${taskRegistryProjection("t")}
       FROM tasks t
       JOIN task_projects p ON p.id = t.project_id
       WHERE t.principal_id = ?
@@ -1328,9 +1282,9 @@ export class TaskRegistry {
       )
       .all(isoNow(), principalId, MAX_PROJECTS * 2) as unknown as TaskRow[];
     const containedCandidates = candidates.filter((candidate) =>
-      projectWithinWorkspace(candidate.project_root, workspaceRoot),
+      projectWithinWorkspace(candidate.execution_root ?? candidate.project_root, workspaceRoot),
     );
-    const explicitCandidates = containedCandidates.filter(
+    const explicitCandidates = candidates.filter(
       (candidate) =>
         candidate.source !== "inferred" &&
         input.sessionId !== null &&
@@ -1356,6 +1310,7 @@ export class TaskRegistry {
       this.#transaction(() => {
         this.#observeTaskSession(taskFromRow(active), input.sessionId, now);
         recordTaskToolExecutionStart(this.#database, active.id, input);
+        this.#executions.startTool(taskFromRow(active), input);
         this.#statements
           .prepare(
             `
@@ -1438,6 +1393,7 @@ export class TaskRegistry {
     );
     this.#transaction(() => {
       const verifiedOutcome = recordTaskToolExecutionCompletion(this.#database, taskId, sessionId ?? null, completedAt, evidence);
+      this.#executions.completeTool(current, sessionId, completedAt, evidence);
       const nextStatus = current.source === "inferred" && remainingActiveCount === 0 ? (verifiedOutcome ?? outcome) : current.status;
       this.#observeTaskSession(current, sessionId, completedAt);
       this.#statements
@@ -1458,6 +1414,7 @@ export class TaskRegistry {
             : current.completedAt,
           taskId,
         );
+      this.#executions.status(taskId, nextStatus, completedAt);
       this.#touchProject(current.projectId, completedAt);
     });
     this.#changed();
@@ -1469,70 +1426,7 @@ export class TaskRegistry {
     afterSequence: number,
     limit: number,
   ): readonly DesktopTaskMessage[] {
-    const messages = (
-      this.#statements
-        .prepare(
-          `
-      SELECT id, task_id, sequence, role, agent_id, agent_name, content, created_at, acknowledged_at
-      FROM task_messages
-      WHERE task_id = ? AND role = 'user' AND sequence > ?
-      ORDER BY sequence ASC
-      LIMIT ?
-    `,
-        )
-        .all(taskId, afterSequence, limit) as unknown as MessageRow[]
-    ).map(messageFromRow);
-    return boundedMessagePage(messages, MAX_TASK_MESSAGE_PAGE_BYTES);
-  }
-
-  #projectTasks(project: ProjectRow): readonly DesktopTaskSummary[] {
-    return (
-      this.#statements
-        .prepare(
-          `
-      SELECT
-        t.id, t.project_id,
-        p.name AS project_name, p.root AS project_root,
-        t.title, t.category, t.status, t.source,
-        substr(t.summary, 1, 241) AS summary,
-        substr(t.current_step, 1, 241) AS current_step,
-        t.progress_current, t.progress_total,
-        CASE WHEN t.progress_label IS NULL THEN NULL ELSE substr(t.progress_label, 1, 121) END AS progress_label,
-        '[]' AS steps_json,
-        t.agent_id,
-        CASE WHEN t.agent_name IS NULL THEN NULL ELSE substr(t.agent_name, 1, 121) END AS agent_name,
-        t.principal_id, t.last_heartbeat_at,
-        CASE WHEN t.last_activity_label IS NULL THEN NULL ELSE substr(t.last_activity_label, 1, 161) END AS last_activity_label,
-        t.last_activity_at, t.agent_ack_sequence, t.next_message_sequence,
-        t.created_at, t.updated_at, t.completed_at,
-        (SELECT COUNT(*) FROM task_messages m WHERE m.task_id = t.id) AS message_count,
-        (SELECT COUNT(*) FROM task_messages m
-           WHERE m.task_id = t.id AND m.role = 'user' AND m.sequence > t.agent_ack_sequence
-        ) AS unread_user_message_count,
-        ${taskCoordinationPendingProjection("t")},
-        ${taskSessionLeaseProjection("t")}
-      FROM tasks t
-      JOIN task_projects p ON p.id = t.project_id
-      WHERE t.project_id = ?
-      ORDER BY
-        CASE t.status
-          WHEN 'running' THEN 0
-          WHEN 'planning' THEN 1
-          WHEN 'queued' THEN 2
-          WHEN 'waiting-user' THEN 3
-          WHEN 'blocked' THEN 4
-          ELSE 5
-        END,
-        t.updated_at DESC
-      LIMIT ?
-    `,
-        )
-        .all(
-          isoNow(),
-          project.id,
-          MAX_TASKS_PER_PROJECT,
-        ) as unknown as TaskRow[]
-    ).map(taskFromRow);
+    return taskMessagePage(this.#statements, taskId, afterSequence, limit, true);
   }
 
   projectIdentity(projectId: string): Pick<ProjectRow, "id" | "name" | "root"> {
@@ -1540,89 +1434,6 @@ export class TaskRegistry {
       .get(requiredText(projectId, "Project id", 128)) as Pick<ProjectRow, "id" | "name" | "root"> | undefined;
     if (project === undefined) throw new RuntimeError("TASK_NOT_FOUND", "Task project was not found.", 404);
     return project;
-  }
-
-  #snapshotPage(
-    projectPredicate: (project: ProjectRow) => boolean,
-    taskPredicate: (task: DesktopTaskSummary) => boolean,
-    offsetValue: number | undefined,
-    limitValue: number | undefined,
-  ): DesktopTaskWorkspaceSnapshot {
-    const offset = normalizedSnapshotOffset(offsetValue);
-    const requestedLimit = normalizedSnapshotLimit(limitValue);
-    const projectRows = this.#statements
-      .prepare(
-        `
-      SELECT id, root, normalized_root, name, created_at, updated_at
-      FROM task_projects
-      ORDER BY updated_at DESC
-      LIMIT ?
-    `,
-      )
-      .all(MAX_PROJECTS) as unknown as ProjectRow[];
-    const sources = projectRows.flatMap((project) => {
-      if (!projectPredicate(project)) return [];
-      const tasks = this.#projectTasks(project).filter(taskPredicate);
-      return tasks.length === 0 ? [] : [{ project, tasks }];
-    });
-    const entries = sources.flatMap((source) =>
-      source.tasks.map((task) => ({ source, task })),
-    );
-    const totalTaskCount = entries.length;
-    const totalProjectCount = sources.length;
-    let pageSize = Math.min(
-      requestedLimit,
-      Math.max(0, totalTaskCount - offset),
-    );
-
-    const buildPage = (size: number): DesktopTaskWorkspaceSnapshot => {
-      const selected = entries.slice(offset, offset + size);
-      const tasksByProject = new Map<string, DesktopTaskListItem[]>();
-      for (const entry of selected) {
-        const tasks = tasksByProject.get(entry.source.project.id) ?? [];
-        tasks.push(taskListItem(entry.task));
-        tasksByProject.set(entry.source.project.id, tasks);
-      }
-      const projects = sources.flatMap((source) => {
-        const pageTasks = tasksByProject.get(source.project.id);
-        return pageTasks === undefined
-          ? []
-          : [projectPageSummary(source.project, source.tasks, pageTasks)];
-      });
-      const nextOffset = offset + size < totalTaskCount ? offset + size : null;
-      return {
-        schemaVersion: TASK_SCHEMA_VERSION,
-        generatedAt: isoNow(),
-        revision: this.#revision,
-        offset,
-        limit: size,
-        totalTaskCount,
-        totalProjectCount,
-        nextOffset,
-        projects,
-      };
-    };
-
-    let snapshot = buildPage(pageSize);
-    while (
-      pageSize > 1 &&
-      Buffer.byteLength(JSON.stringify(snapshot, null, 2), "utf8") >
-        MAX_TASK_SNAPSHOT_BYTES
-    ) {
-      pageSize = Math.max(1, Math.floor(pageSize / 2));
-      snapshot = buildPage(pageSize);
-    }
-    if (
-      Buffer.byteLength(JSON.stringify(snapshot, null, 2), "utf8") >
-      MAX_TASK_SNAPSHOT_BYTES
-    ) {
-      throw new RuntimeError(
-        "POLICY_DENIED",
-        "One task snapshot item exceeds the bounded control-plane response size.",
-        409,
-      );
-    }
-    return snapshot;
   }
 
   #assertPrincipalCanRead(task: DesktopTaskSummary, principalId: string): void {
@@ -1651,12 +1462,7 @@ export class TaskRegistry {
       .prepare(
         `
       SELECT t.*, p.name AS project_name, p.root AS project_root,
-        (SELECT COUNT(*) FROM task_messages m WHERE m.task_id = t.id) AS message_count,
-        (SELECT COUNT(*) FROM task_messages m
-           WHERE m.task_id = t.id AND m.role = 'user' AND m.sequence > t.agent_ack_sequence
-        ) AS unread_user_message_count,
-        ${taskCoordinationPendingProjection("t")},
-        ${taskSessionLeaseProjection("t")}
+        ${taskRegistryProjection("t")}
       FROM tasks t
       JOIN task_projects p ON p.id = t.project_id
       WHERE t.id = ?
@@ -1673,12 +1479,7 @@ export class TaskRegistry {
       .prepare(
         `
       SELECT t.*, p.name AS project_name, p.root AS project_root,
-        (SELECT COUNT(*) FROM task_messages m WHERE m.task_id = t.id) AS message_count,
-        (SELECT COUNT(*) FROM task_messages m
-           WHERE m.task_id = t.id AND m.role = 'user' AND m.sequence > t.agent_ack_sequence
-        ) AS unread_user_message_count,
-        ${taskCoordinationPendingProjection("t")},
-        ${taskSessionLeaseProjection("t")}
+        ${taskRegistryProjection("t")}
       FROM tasks t
       JOIN task_projects p ON p.id = t.project_id
       WHERE t.project_id = ? AND t.idempotency_key = ?
@@ -1688,76 +1489,18 @@ export class TaskRegistry {
   }
 
   #appendMessage(
-    taskId: string,
-    role: DesktopTaskMessageRole,
-    content: string,
-    agentId: string | null,
-    agentName: string | null,
-    createdAt: string,
+    taskId: string, role: DesktopTaskMessageRole, content: string, agentId: string | null,
+    agentName: string | null, createdAt: string,
+    attachments: readonly DesktopTaskAttachmentReference[] = [], requestId?: string,
+    blocks?: readonly import("@sovereign/control-plane-contract").TaskReplyBlock[],
   ): DesktopTaskMessage {
-    const next = this.#statements
-      .prepare(
-        `
-      SELECT next_message_sequence AS sequence
-      FROM tasks
-      WHERE id = ?
-    `,
-      )
-      .get(taskId) as { readonly sequence: number } | undefined;
-    if (next === undefined) {
-      throw new RuntimeError("TASK_NOT_FOUND", `Unknown task: ${taskId}`, 404);
-    }
-    if (
-      !Number.isSafeInteger(next.sequence) ||
-      next.sequence < 1 ||
-      next.sequence >= Number.MAX_SAFE_INTEGER
-    ) {
-      throw new RuntimeError(
-        "POLICY_DENIED",
-        "Task conversation sequence capacity is exhausted.",
-        409,
-      );
-    }
-    const row: MessageRow = {
-      id: randomUUID(),
-      task_id: taskId,
-      sequence: next.sequence,
-      role,
-      agent_id: agentId,
-      agent_name: agentName,
-      content,
-      created_at: createdAt,
-      acknowledged_at: null,
-    };
-    this.#statements
-      .prepare("UPDATE tasks SET next_message_sequence = ? WHERE id = ?")
-      .run(next.sequence + 1, taskId);
-    this.#statements
-      .prepare(
-        `
-      INSERT INTO task_messages(
-        id, task_id, sequence, role, agent_id, agent_name, content, created_at, acknowledged_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
-    `,
-      )
-      .run(
-        row.id,
-        row.task_id,
-        row.sequence,
-        row.role,
-        row.agent_id,
-        row.agent_name,
-        row.content,
-        row.created_at,
-      );
-
-    this.#messageRetention.enforceAfterAppend({
-      taskId,
-      messageId: row.id,
-      role,
+    const message = appendTaskMessage(this.#statements, {
+      taskId, role, content, agentId, agentName, createdAt, attachments,
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(blocks === undefined ? {} : { blocks }),
     });
-
-    return messageFromRow(row);
+    recordTaskBusinessActivity(this.#statements, taskId, createdAt, taskMessageActivityLabel(role));
+    return message;
   }
 
   #transaction<T>(operation: () => T): T {
@@ -1784,6 +1527,8 @@ export class TaskRegistry {
 
   #changed(): void {
     this.#revision += 1;
+    this.#events.changed();
+    this.#continuations.taskStateChanged();
     try {
       this.#onChanged?.();
     } catch {

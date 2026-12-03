@@ -1,6 +1,9 @@
-import type { UiLanguage } from "./localization.js";
-import type { ExperienceMode, StartupViewPreference } from "./navigation-state.js";
 import type { UiTheme } from "./ui-theme.js";
+
+/** Persisted preferences are data-only; they must not depend on either renderer implementation. */
+export type UiLanguage = "en" | "zh-CN";
+export type ExperienceMode = "simple" | "full";
+export type StartupViewPreference = "overview" | "tasks" | "approvals" | "agent" | "runs" | "last";
 
 export type UiScale = 1 | 1.1 | 1.25 | 1.5;
 export type UiFontScale = 1 | 1.1 | 1.2 | 1.3;

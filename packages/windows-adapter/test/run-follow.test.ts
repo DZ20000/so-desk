@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -128,3 +128,66 @@ describe("managed-run output change waiting", () => {
     }
   });
 });
+
+
+it.skipIf(process.platform !== "win32")("finishes an exited launcher while its independent child keeps inherited output open", async () => {
+  const root = await mkdtemp(join(tmpdir(), "scr-inherited-output-"));
+  const stopFile = join(root, "stop"), pulseFile = join(root, "pulse"), stoppedFile = join(root, "stopped");
+  const childFile = join(root, "background.cjs"), launcherFile = join(root, "launcher.ps1");
+  const completed = vi.fn();
+  const manager = new ManagedRunManager(new MemoryRunStore(), 65_536, completed);
+  const background = [
+    "const fs=require('node:fs');",
+    "let pulse=0;",
+    "const timer=setInterval(()=>{",
+    "if(fs.existsSync(process.argv[2])){clearInterval(timer);fs.writeFileSync(process.argv[4],'stopped');process.exit(0);}",
+    "fs.writeFileSync(process.argv[3],String(++pulse));",
+    "},50);",
+    "setTimeout(()=>process.exit(2),15000).unref();",
+  ].join("");
+  const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+  await writeFile(childFile, background);
+  await writeFile(launcherFile, [
+    "$ErrorActionPreference='Stop'",
+    "$child = Start-Process -FilePath " + quote(process.execPath) + " -ArgumentList @(" +
+      [childFile, stopFile, pulseFile, stoppedFile].map(value => quote('"' + value + '"')).join(",") + ") -NoNewWindow -PassThru",
+    "$deadline=[DateTime]::UtcNow.AddSeconds(4)",
+    "while (!(Test-Path -LiteralPath " + quote(pulseFile) + ") -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }",
+    "if (!(Test-Path -LiteralPath " + quote(pulseFile) + ")) { throw 'Isolated child did not become ready' }",
+    "[Console]::Out.WriteLine('launcher-finished')",
+    "exit 0",
+  ].join("\n"));
+  let runId: string | undefined;
+  try {
+    const started = manager.start({
+      kind: "terminal", label: "exited-launcher-with-live-child", workspaceId: "workspace",
+      command: join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      args: ["-NoProfile", "-NonInteractive", "-File", launcherFile],
+      cwd: root, timeoutMs: 15_000,
+    });
+    runId = started.id;
+    await vi.waitFor(() => {
+      const current = manager.get(started.id);
+      expect(current, current?.stderr).toMatchObject({
+        state: "succeeded", exitCode: 0, cancelRequested: false,
+      });
+      expect(current?.stdout.trim()).toBe("launcher-finished");
+    }, { timeout: 4_000 });
+    expect(completed).toHaveBeenCalledTimes(1);
+    expect(manager.activeProcesses()).toEqual([]);
+    const before = Number(await readFile(pulseFile, "utf8"));
+    manager.cancel(started.id);
+    await manager.shutdown();
+    await vi.waitFor(async () => expect(Number(await readFile(pulseFile, "utf8"))).toBeGreaterThan(before + 2),
+      { timeout: 2_000 });
+    expect(completed).toHaveBeenCalledTimes(1);
+    expect(manager.get(started.id)?.state).toBe("succeeded");
+  } finally {
+    await writeFile(stopFile, "stop");
+    const childStarted = await readFile(pulseFile, "utf8").then(() => true, () => false);
+    if (childStarted) await vi.waitFor(async () => expect(await readFile(stoppedFile, "utf8")).toBe("stopped"), { timeout: 2_000 });
+    if (runId) await vi.waitFor(() => expect(manager.get(runId!)?.state).not.toBe("running"), { timeout: 2_000 });
+    await manager.shutdown();
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}, 12_000);

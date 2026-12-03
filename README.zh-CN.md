@@ -18,6 +18,12 @@ Sovereign 把 **Task、Agent 所有权、权限、消息、执行状态和证据
 
 ChatGPT Web 是一种受支持的连接方式。**Sovereign Code Runtime 是独立开源项目，与 OpenAI 不存在隶属、背书或赞助关系。** OpenAI 与 ChatGPT 是其各自权利人的商标。
 
+## 公开 Windows 便携版
+
+软件默认打开 **概览与连接**，连接入口显示在进行中的任务上方。便携包包含 Windows 桌面应用、本地 MCP Runtime、任务历史、工作区权限、审批和审计。
+
+连接 ChatGPT 或 Gemini 时使用自己的工作区和账号。便携包提供连接入口。账号凭据、外部隧道客户端、个人 Telegram 转接和本机签名身份由各自部署配置。Skillshare 可读取你配置的 Hub。Android Agent 源码位于独立子项目，便携包仅适用于 Windows。
+
 ## SO 解决什么问题
 
 网页对话并不适合作为长期本地工作的权威存储。会话可能在命令运行中、文件已经修改后，或者交接完成前消失。

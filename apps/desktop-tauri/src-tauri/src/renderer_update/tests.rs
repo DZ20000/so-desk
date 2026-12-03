@@ -401,6 +401,35 @@ fn rejects_extra_payload_entries_and_protocol_traversal() {
 }
 
 #[test]
+fn trusted_first_start_persists_a_baseline_without_rewriting_healthy_state() {
+    let temporary = TempDir::new().expect("temporary renderer root");
+    let pair = signing_key();
+    drop(manager(temporary.path(), &pair));
+    let baseline = load_state_journal(temporary.path()).expect("durable baseline");
+    assert_eq!(baseline.revision.storage_revision, 1);
+    assert!(baseline.sha256.is_some());
+    drop(manager(temporary.path(), &pair));
+    assert_eq!(load_state_journal(temporary.path()).unwrap().sha256, baseline.sha256);
+    let disabled = TempDir::new().unwrap();
+    RendererUpdateManager::from_parts(disabled.path().to_path_buf(), Url::parse("tauri://localhost/").unwrap(), Vec::new(), true).unwrap();
+    assert!(load_state_journal(disabled.path()).unwrap().sha256.is_none());
+}
+
+#[test]
+fn empty_trusted_journal_retains_verified_slots_sequence_floor() {
+    let temporary = TempDir::new().unwrap();
+    let pair = signing_key();
+    write_inbox(temporary.path(), "renderer-existing-0002", &pair);
+    let current = manager(temporary.path(), &pair);
+    current.install("renderer-existing-0002").unwrap();
+    drop(current);
+    fs::remove_dir_all(temporary.path().join("state")).unwrap();
+    let reopened = manager(temporary.path(), &pair);
+    assert_eq!(reopened.status().highest_release_sequence, 2);
+    assert_eq!(load_state_journal(temporary.path()).unwrap().revision.storage_revision, 1);
+}
+
+#[test]
 fn staged_renderer_does_not_raise_the_activation_floor_on_a_clean_restart() {
     let temporary = TempDir::new().expect("temporary renderer root");
     let pair = signing_key();
@@ -842,3 +871,6 @@ fn quarantines_corrupt_state_and_restores_the_built_in_renderer() {
         .count();
     assert_eq!(quarantines, 1);
 }
+
+#[path = "nonce_protocol_tests.rs"]
+mod nonce_protocol;

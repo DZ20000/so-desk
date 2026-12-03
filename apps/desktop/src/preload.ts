@@ -1,4 +1,7 @@
+import { taskContinuationPreload } from "./task-continuation-preload.js";
 import { contextBridge, ipcRenderer } from "electron";
+import { installWindowChromePreload } from "./window-chrome-preload.js";
+import { installTaskWindowsPreload } from "./task-window-preload.js";
 
 import {
   IPC_CHANNELS,
@@ -19,7 +22,15 @@ import {
   type DesktopRuntimeState,
   type RuntimeCandidateUpdateStatus,
   type DesktopTaskDetail,
+  type DesktopTaskAttachmentCapabilities,
+  type DesktopTaskAttachmentBatch,
+  type DesktopTaskAttachmentInspection,
+  type DesktopTaskUserMessageWithAttachmentsInput,
   type DesktopTaskWorkspaceSnapshot,
+  type DesktopTaskWorkspaceSearch,
+  type DesktopTaskArchiveFilter,
+  type DesktopTaskOrganizationCommand,
+  type DesktopTaskOrganizationResult,
   type TaskCoordinationOperatorInbox,
   type SovereignDesktopApi,
 } from "./shared.js";
@@ -83,6 +94,7 @@ function rejectRuntimeCandidateUpdateInElectron(): Promise<never> {
 }
 
 const api: SovereignDesktopApi = {
+  ...taskContinuationPreload(),
   getState: () =>
     ipcRenderer.invoke(IPC_CHANNELS.getState) as Promise<DesktopRuntimeState>,
   chooseWorkspace: () =>
@@ -122,14 +134,19 @@ const api: SovereignDesktopApi = {
     ipcRenderer.invoke(IPC_CHANNELS.getRun, runId) as Promise<DesktopRunRecord>,
   cancelRun: (runId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.cancelRun, runId) as Promise<DesktopRunRecord>,
-  getTaskWorkspace: (offset = 0, limit = 64) =>
+  getTaskWorkspace: (offset = 0, limit = 64, archiveFilter?: DesktopTaskArchiveFilter, search?: DesktopTaskWorkspaceSearch) =>
     ipcRenderer.invoke(
       IPC_CHANNELS.getTaskWorkspace,
       offset,
       limit,
+      archiveFilter,
+      search,
     ) as Promise<DesktopTaskWorkspaceSnapshot>,
-  getTaskDetail: (taskId: string, messageLimit = 200, beforeSequence?: number) =>
+  organizeTasks: (input: DesktopTaskOrganizationCommand) =>
+    ipcRenderer.invoke(IPC_CHANNELS.organizeTasks, input) as Promise<DesktopTaskOrganizationResult>,
+  getTaskDetail: (taskId: string, messageLimit = 200, beforeSequence?: number | string) =>
     ipcRenderer.invoke(IPC_CHANNELS.getTaskDetail, taskId, messageLimit, beforeSequence) as Promise<DesktopTaskDetail>,
+  openRelatedConversation: (taskId, url) => ipcRenderer.invoke(IPC_CHANNELS.openRelatedConversation, taskId, url),
   getTaskCoordinationInbox: (
     taskId: string,
     beforeSequence?: number,
@@ -143,6 +160,18 @@ const api: SovereignDesktopApi = {
     ) as Promise<TaskCoordinationOperatorInbox>,
   sendTaskUserMessage: (taskId: string, content: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.sendTaskUserMessage, taskId, content) as Promise<DesktopTaskDetail>,
+  getTaskAttachmentCapabilities: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.getTaskAttachmentCapabilities) as Promise<DesktopTaskAttachmentCapabilities>,
+  chooseTaskAttachments: (taskId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.chooseTaskAttachments, taskId) as Promise<DesktopTaskAttachmentBatch>,
+  pasteTaskAttachments: (taskId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.pasteTaskAttachments, taskId) as Promise<DesktopTaskAttachmentBatch>,
+  previewTaskImage: (taskId: string, attachmentId: string, offsetBytes = 0, sourceTaskId?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.previewTaskImage, taskId, attachmentId, offsetBytes, sourceTaskId) as Promise<import("@sovereign/control-plane-contract").TaskImagePreview>,
+  inspectTaskAttachments: (taskId: string, attachmentIds: readonly string[], sourceTaskId?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.inspectTaskAttachments, taskId, attachmentIds, sourceTaskId) as Promise<readonly DesktopTaskAttachmentInspection[]>,
+  sendTaskUserMessageWithAttachments: (input: DesktopTaskUserMessageWithAttachmentsInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.sendTaskUserMessageWithAttachments, input) as Promise<DesktopTaskDetail>,
   invokeTool: <T = unknown>(
     toolName: DesktopDirectToolName,
     input: Readonly<Record<string, unknown>>,
@@ -209,3 +238,5 @@ const api: SovereignDesktopApi = {
 };
 
 contextBridge.exposeInMainWorld("sovereign", api);
+installWindowChromePreload();
+installTaskWindowsPreload();

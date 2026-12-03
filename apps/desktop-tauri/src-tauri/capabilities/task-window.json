@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "task-conversation-webview",
+  "description": "Bound Task conversation windows; no runtime lifecycle, install, activation, approval or workspace control.",
+  "windows": [
+    "task-*"
+  ],
+  "permissions": [
+    "allow-ui-ready",
+    "allow-task-window-request",
+    "allow-task-window-control-call",
+    "allow-task-window-chrome",
+    "allow-task-window-set-ui-scale",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

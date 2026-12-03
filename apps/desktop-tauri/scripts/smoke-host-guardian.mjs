@@ -83,6 +83,23 @@ async function waitForFile(path, timeoutMs = 10_000) {
   throw new Error(`Expected file was not created: ${path}`);
 }
 
+async function assertQuietGuardianReceipt(incidentPath, outcome, startedAt, guardian) {
+  const receipt = JSON.parse(await readFile(incidentPath, "utf8"));
+  const occurredAt = typeof receipt?.occurredAt === "string" ? Date.parse(receipt.occurredAt) : NaN;
+  // Quiet receipts contain no PID: the fresh fixture path and awaited child bind this observation.
+  if (
+    !Number.isSafeInteger(guardian.pid) || guardian.pid <= 0 ||
+    guardian.exitCode !== 0 || guardian.signalCode !== null ||
+    receipt === null || typeof receipt !== "object" || Array.isArray(receipt) ||
+    Object.keys(receipt).sort().join(",") !== "occurredAt,outcome,schemaVersion" ||
+    receipt.schemaVersion !== "scr.host-guardian-incident/v1" || receipt.outcome !== outcome ||
+    !Number.isFinite(occurredAt) || new Date(occurredAt).toISOString() !== receipt.occurredAt ||
+    occurredAt < startedAt || occurredAt > Date.now()
+  ) {
+    throw new Error(`Quiet Guardian receipt did not match the owned ${outcome} scenario.`);
+  }
+}
+
 async function stopParent(parent) {
   if (parent.exitCode === null) {
     parent.kill();
@@ -162,6 +179,7 @@ async function main() {
       intent: "running",
       parentPid: preflightParent.pid,
     });
+    const preflightStartedAt = Date.now();
     const preflightGuardian = startGuardian({
       parentPid: preflightParent.pid,
       shellArgs: [targetScript, preflightMarker],
@@ -184,11 +202,13 @@ async function main() {
       preflightExit !== 0 ||
       existsSync(preflightMarker) ||
       existsSync(preflightHistory) ||
-      existsSync(preflightIncident) ||
       existsSync(preflightControl)
     ) {
       throw new Error("Candidate-preflight guardian unexpectedly restarted or persisted recovery state.");
     }
+    await assertQuietGuardianReceipt(
+      preflightIncident, "update-preflight-observed", preflightStartedAt, preflightGuardian,
+    );
 
     const intentionalMarker = resolve(root, "intentional.marker");
     const intentionalControl = resolve(root, "intentional-control.json");
@@ -203,6 +223,7 @@ async function main() {
       intent: "running",
       parentPid: intentionalParent.pid,
     });
+    const intentionalStartedAt = Date.now();
     const intentionalGuardian = startGuardian({
       parentPid: intentionalParent.pid,
       shellArgs: [targetScript, intentionalMarker],
@@ -221,9 +242,17 @@ async function main() {
     });
     await stopParent(intentionalParent);
     const intentionalExit = await waitForExit(intentionalGuardian);
-    if (intentionalExit !== 0 || existsSync(intentionalMarker) || existsSync(intentionalIncident)) {
-      throw new Error("Intentional exit unexpectedly restarted the shell or wrote an incident.");
+    if (
+      intentionalExit !== 0 ||
+      existsSync(intentionalMarker) ||
+      existsSync(intentionalHistory) ||
+      existsSync(intentionalControl)
+    ) {
+      throw new Error("Intentional exit unexpectedly restarted the shell or persisted recovery state.");
     }
+    await assertQuietGuardianReceipt(
+      intentionalIncident, "intentional-exit", intentionalStartedAt, intentionalGuardian,
+    );
 
     const circuitMarker = resolve(root, "circuit.marker");
     const circuitControl = resolve(root, "circuit-control.json");

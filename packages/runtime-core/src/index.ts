@@ -1,9 +1,12 @@
+import { RuntimeError } from "./errors.js";
+export { RuntimeError, toPublicRuntimeError, type RuntimeErrorCode, type PublicRuntimeError } from "./errors.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export * from "./runs.js";
+export * from "./response-budget.js";
 export * from "./gateway-session-policy.js";
 
 // Replaced by the Runtime Host bundler, so hot-updated hosts report their own source.
@@ -79,80 +82,6 @@ export function createPrincipal(
   };
 }
 
-export type RuntimeErrorCode =
-  | "AUTH_REQUIRED"
-  | "AUTH_INVALID"
-  | "HOST_DENIED"
-  | "ORIGIN_DENIED"
-  | "INVALID_PRINCIPAL"
-  | "POLICY_DENIED"
-  | "WORKSPACE_NOT_FOUND"
-  | "PATH_REJECTED"
-  | "PATH_ESCAPE"
-  | "PATH_SYMLINK"
-  | "PATH_NOT_FOUND"
-  | "PATH_NOT_DIRECTORY"
-  | "PATH_CHANGED"
-  | "FILE_EXISTS"
-  | "FILE_LINKED"
-  | "FILE_NOT_REGULAR"
-  | "FILE_TOO_LARGE"
-  | "INVALID_HASH"
-  | "STALE_HASH"
-  | "TOOL_NOT_FOUND"
-  | "INVALID_INPUT"
-  | "PROCESS_FAILED"
-  | "PROCESS_TIMEOUT"
-  | "PYTHON_UNAVAILABLE"
-  | "RUN_NOT_FOUND"
-  | "TASK_NOT_FOUND"
-  | "INTERNAL_ERROR";
-
-export class RuntimeError extends Error {
-  readonly code: RuntimeErrorCode;
-  readonly status: number;
-  readonly details?: Readonly<Record<string, unknown>>;
-
-  constructor(
-    code: RuntimeErrorCode,
-    message: string,
-    status = 400,
-    details?: Readonly<Record<string, unknown>>,
-  ) {
-    super(message);
-    this.name = "RuntimeError";
-    this.code = code;
-    this.status = status;
-    if (details !== undefined) {
-      this.details = details;
-    }
-  }
-}
-
-export interface PublicRuntimeError {
-  readonly code: RuntimeErrorCode;
-  readonly message: string;
-  readonly status: number;
-  readonly details?: Readonly<Record<string, unknown>>;
-}
-
-export function toPublicRuntimeError(error: unknown): PublicRuntimeError {
-  if (error instanceof RuntimeError) {
-    return {
-      code: error.code,
-      message: error.message,
-      status: error.status,
-      ...(error.details === undefined ? {} : { details: error.details }),
-    };
-  }
-
-  return {
-    code: "INTERNAL_ERROR",
-    message: "An internal runtime error occurred.",
-    status: 500,
-  };
-}
-
 export class PolicyEngine {
   require(
     principal: Principal,
@@ -197,6 +126,7 @@ export type ToolCategory =
   | "python"
   | "runs"
   | "tasks"
+  | "conversation"
   | "validation"
   | "terminal"
   | "browser"

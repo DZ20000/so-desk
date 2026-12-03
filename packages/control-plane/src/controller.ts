@@ -1,3 +1,6 @@
+import { registerSkillHubWorkspaces, skillHubGatewayOptions } from "./skill-hub-settings.js";
+import { controllerTaskContinuation } from "./task-continuation-controller.js";
+import { ownedControlPlaneProcesses } from "./owned-control-plane-processes.js";
 import { randomBytes } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -16,12 +19,15 @@ import {
   type DesktopPermissionLevel,
   type DesktopPermissionProfile,
   type DesktopProjectWorkspaces,
-  type DesktopResourceProcessRole,
   type DesktopRunRecord,
   type DesktopRunSummary,
   type DesktopRuntimeState,
   type DesktopTaskDetail,
   type DesktopTaskWorkspaceSnapshot,
+  type DesktopTaskWorkspaceSearch,
+  type DesktopTaskArchiveFilter,
+  type DesktopTaskOrganizationCommand,
+  type DesktopTaskOrganizationResult,
   type TaskCoordinationOperatorInbox,
   type DesktopSecureTunnelAutomationInput,
   type DesktopSecureTunnelConfigurationInput,
@@ -47,7 +53,6 @@ import { externalApprovalPresentation } from "./external-approval-presentation.j
 import {
   ApprovalBroker,
   type ApprovalCancellationReason,
-  type ApprovalSurface,
 } from "./approval-broker.js";
 import {
   createControlPlaneFailoverState,
@@ -82,10 +87,11 @@ import {
   createTaskGatewaySessionCallbacks,
   createTaskGatewayToolDefinitions,
   isTaskActivityIgnoredTool,
-  normalizeTaskBoundToolInput,
   touchTaskSessionForToolActivity,
 } from "./task-gateway-integration.js";
 import { GeminiConnectionManager } from "./gemini-connection.js";
+import { applyControllerToolDefinitionsUpdate, type ControllerToolDefinitionsUpdate } from "./controller-tool-update.js";
+import { MainMaintenanceCoordinator } from "./maintenance-main-coordinator.js";
 import {
   desktopConnectionBundle,
   localGatewayConnection,
@@ -108,95 +114,11 @@ import {
   sameWorkspaceRoot,
 } from "./project-workspaces.js";
 
-const DIRECT_TOOL_NAMES = new Set<DesktopDirectToolName>([
-  "terminal.session.list",
-  "terminal.session.read",
-  "terminal.session.create",
-  "terminal.session.write",
-  "terminal.session.resize",
-  "terminal.session.close",
-  "python.capabilities",
-  "python.start",
-  "browser.capabilities",
-  "browser.session.list",
-  "browser.session.create",
-  "browser.navigate",
-  "browser.observe",
-  "browser.click",
-  "browser.type",
-  "browser.evaluate",
-  "browser.session.close",
-  "workflow.templates",
-  "workflow.start",
-  "computer.capabilities",
-  "computer.observe",
-  "computer.action",
-]);
+import { isDesktopDirectToolName } from "./desktop-direct-tools.js";
+export { isDesktopDirectToolName } from "./desktop-direct-tools.js";
 
-export function isDesktopDirectToolName(
-  value: string,
-): value is DesktopDirectToolName {
-  return DIRECT_TOOL_NAMES.has(value as DesktopDirectToolName);
-}
-
-export interface ControlPlanePrompt {
-  readonly type: "warning" | "question";
-  readonly title: string;
-  readonly message: string;
-  readonly detail: string;
-  readonly buttons: readonly string[];
-  readonly defaultId: number;
-  readonly cancelId: number;
-}
-
-export interface ProtectedSecretRestore {
-  readonly value: string;
-  readonly encoded: string;
-}
-
-export interface ControlPlaneShellPort {
-  chooseWorkspace(): Promise<string | null>;
-  chooseSecureTunnelExecutable(): Promise<string | null>;
-  protectSecret(value: string): Promise<string | null>;
-  restoreSecret(encoded: string): Promise<ProtectedSecretRestore | null>;
-  prompt(request: ControlPlanePrompt): Promise<number>;
-}
-
-export interface ControlPlaneControllerOptions {
-  readonly userDataPath: string;
-  readonly nativeAgentPath: string;
-  readonly packagedTunnelClientPath?: string;
-  readonly environmentWorkspaceRoot?: string;
-  readonly runCompletionNotificationsEnabled?: boolean;
-  readonly sandboxExecutablePath?: string;
-  readonly sandboxExpectedVersion?: string;
-  readonly sandboxExpectedExecutableSha256?: string;
-  readonly sandboxRunner?: SandboxProcessRunner;
-  readonly shell: ControlPlaneShellPort;
-  readonly approvalSurface: ApprovalSurface;
-  readonly onStateChanged?: (state: DesktopRuntimeState) => void;
-  readonly secureTunnelFactory?: (
-    options: SecureTunnelControllerOptions,
-  ) => SecureMcpTunnelController;
-  readonly controlPlaneFailoverPolicy?: ControlPlaneFailoverPolicyOverrides;
-  readonly passiveCutoverCandidate?: boolean;
-  /** Trusted local supervisor injection used to preserve existing MCP credentials. */
-  readonly gatewayBearerToken?: string;
-  /** Supplied only by an eligible product owner; isolated controllers publish nothing. */
-  readonly onAuthoritativeGatewayConnection?: (
-    endpoint: string,
-    bearerToken: string,
-  ) => Promise<void>;
-}
-
-export interface ControlPlaneOwnedProcess {
-  readonly processId: number;
-  readonly role: Extract<
-    DesktopResourceProcessRole,
-    "tunnel" | "managed-run" | "terminal" | "browser"
-  >;
-  readonly label: string;
-}
+import type { ControlPlaneControllerOptions, ControlPlaneShellPort, ControlPlaneOwnedProcess, ControlPlaneFailoverPolicyOverrides } from "./controller-options.js";
+export type { ControlPlaneControllerOptions, ControlPlaneShellPort, ControlPlaneOwnedProcess, ControlPlanePrompt, ProtectedSecretRestore } from "./controller-options.js";
 
 function messageFrom(error: unknown): string {
   return error instanceof Error
@@ -230,10 +152,6 @@ function monotonicMilliseconds(): number {
   return Math.max(0, Math.floor(performance.now()));
 }
 
-type ControlPlaneFailoverPolicyOverrides = Partial<
-  Omit<ControlPlaneFailoverPolicy, "routeOrder">
->;
-
 function routePolicy(
   routeOrder: readonly ControlPlaneRouteId[],
   overrides: ControlPlaneFailoverPolicyOverrides = {},
@@ -256,8 +174,10 @@ export class ControlPlaneController {
   readonly #controlPlaneFailoverPolicyOverrides: ControlPlaneFailoverPolicyOverrides;
   readonly #secureTunnel: SecureMcpTunnelController;
   readonly #gemini: GeminiConnectionManager;
+  readonly #maintenance: MainMaintenanceCoordinator;
   readonly #externalApprovalBroker: ApprovalBroker;
   readonly #taskRegistry: TaskRegistry;
+  readonly #taskContinuation: ReturnType<typeof controllerTaskContinuation>;
   readonly #projectWorkspaces: ProjectWorkspaces;
   readonly #securityStorageRoot: string;
   readonly #credentialReferencePath: string;
@@ -336,6 +256,7 @@ export class ControlPlaneController {
       ((tunnelOptions: SecureTunnelControllerOptions) =>
         new SecureMcpTunnelController(tunnelOptions));
     this.#secureTunnel = createSecureTunnel({
+      maintenanceUserDataPath: options.userDataPath,
       healthUrlFile: join(
         options.userDataPath,
         "secure-tunnel",
@@ -353,6 +274,10 @@ export class ControlPlaneController {
       databasePath: defaultTaskDatabasePath(options.userDataPath),
       onChanged: () => this.#emit(),
     });
+    this.#taskContinuation = controllerTaskContinuation(options, this.#taskRegistry, () =>
+      this.#onAuthoritativeGatewayConnection !== undefined && !this.#passiveCutoverCandidate &&
+      this.#cutoverDetachedCheckpointId === null && this.#phase === "running" &&
+      this.#runtime?.trafficStatus().acceptingRequests === true, () => this.#maintenance.allowsExternalTraffic());
     this.#projectWorkspaces = new ProjectWorkspaces({
       settings: () => this.#settings,
       save: async (settings) => {
@@ -379,6 +304,38 @@ export class ControlPlaneController {
     this.#sandboxExpectedExecutableSha256 =
       options.sandboxExpectedExecutableSha256;
     this.#sandboxRunner = options.sandboxRunner;
+    this.#maintenance = new MainMaintenanceCoordinator(options.userDataPath, {
+      enqueue: (operation) => this.#enqueue(operation),
+      wantsTunnel: () => {
+        const tunnel = this.#secureTunnel.state();
+        return this.#routeDesiredRunning || this.#settings.secureTunnelAutoStart || tunnel.desiredRunning || tunnel.processId !== null;
+      },
+      setMessage: (message) => {
+        if (message === null && !this.#errorMessage?.startsWith("Independent maintenance")) return;
+        if (message !== this.#errorMessage) { this.#errorMessage = message; this.#emit(); }
+      },
+      suspend: async () => {
+        this.#taskContinuation.suspend();
+        this.#secureTunnel.setAutoReconnect(false);
+        await this.#gemini.suspend();
+        if (this.#routingEnabled()) await this.#stopControlPlaneRouting("Independent maintenance owns the external route.");
+        else await this.#secureTunnel.stop();
+      },
+      resume: async (wantsTunnel) => {
+        if (this.#runtime === null || this.#phase !== "running" || this.#passiveCutoverCandidate || this.#cutoverDetachedCheckpointId !== null) return;
+        await this.#publishGatewayConnection();
+        if (!await this.#maintenance.allowsExternalTraffic()) return;
+        this.#secureTunnel.setAutoReconnect(this.#routingEnabled() ? false : this.#settings.secureTunnelAutoReconnect);
+        if (wantsTunnel()) await this.#startConfiguredTunnel(false, true);
+      },
+      observe: () => {
+        if (this.#passiveCutoverCandidate || this.#cutoverDetachedCheckpointId !== null) return null;
+        const state = this.state(), routing = state.secureTunnel.controlPlaneRouting;
+        const routeReady = !routing.enabled || (routing.activeRoute !== null && routing.routes[routing.activeRoute].status === "ready");
+        return { gatewayEndpoint: state.endpoint, phase: state.phase,
+          externalConnectionReady: state.secureTunnel.phase === "ready" && state.secureTunnel.processId !== null && routeReady };
+      },
+    });
   }
 
   #handleExternalToolActivity(event: ToolExecutionActivityEvent): void {
@@ -404,7 +361,7 @@ export class ControlPlaneController {
         workspaceId: event.workspaceId,
         startedAt: event.startedAt,
       });
-      const workspaceRoot = this.#settings.workspaceRoot;
+      const workspaceRoot = this.#runtime?.workspaces().find(workspace => workspace.id === event.workspaceId)?.root ?? null;
       if (
         workspaceRoot !== null &&
         !isTaskActivityIgnoredTool(event.toolName)
@@ -873,6 +830,7 @@ export class ControlPlaneController {
     effect: Extract<ControlPlaneFailoverEffect, { kind: "launch" }>,
     interactive: boolean,
   ): Promise<boolean> {
+    if (!await this.#maintenance.allowsExternalTraffic()) return false;
     if (
       !this.#routeDesiredRunning ||
       effect.generation !== this.#controlPlaneRouteState.attemptGeneration ||
@@ -983,6 +941,7 @@ export class ControlPlaneController {
   }
 
   async #startRoutedTunnel(interactive: boolean): Promise<void> {
+    if (!await this.#maintenance.allowsExternalTraffic()) return;
     const tunnel = this.#secureTunnel.state();
     if (
       this.#routeDesiredRunning &&
@@ -1349,6 +1308,7 @@ export class ControlPlaneController {
       this.#errorMessage = messageFrom(error);
       this.#emit();
     }
+    this.#maintenance.start();
   }
 
   state(): DesktopRuntimeState {
@@ -1467,6 +1427,7 @@ export class ControlPlaneController {
   }
 
   start(): Promise<DesktopRuntimeState> {
+    this.#maintenance.requestStart(this.#settings.secureTunnelAutoStart);
     return this.#enqueue(async () => {
       await this.#startNow();
       await this.#startConfiguredTunnel(false);
@@ -1475,13 +1436,16 @@ export class ControlPlaneController {
   }
 
   stop(): Promise<DesktopRuntimeState> {
+    this.#taskContinuation.suspend();
+    this.#maintenance.requestStop();
     this.#gemini.cancelPendingOperations();
     if (this.#routingEnabled()) {
       this.#routeDesiredRunning = false;
       this.#cancelRouteLaunchTimer();
     }
     return this.#enqueue(async () => {
-      await this.#stopNow();
+      try { await this.#stopNow(); }
+      finally { await this.#maintenance.flushRequestedIntent(); }
       return this.state();
     });
   }
@@ -1564,7 +1528,9 @@ export class ControlPlaneController {
     return this.#gemini.configure(input);
   }
 
-  startGeminiConnection() {
+  async startGeminiConnection() {
+    this.#maintenance.requestStart();
+    if (!await this.#maintenance.allowsExternalTraffic()) throw new Error("Independent maintenance currently blocks external connection startup.");
     return this.#gemini.start();
   }
 
@@ -1869,6 +1835,7 @@ export class ControlPlaneController {
   }
 
   startSecureTunnel(): Promise<DesktopRuntimeState> {
+    this.#maintenance.requestStart(true);
     return this.#enqueue(async () => {
       await this.#startConfiguredTunnel(true, true);
       return this.state();
@@ -1876,12 +1843,14 @@ export class ControlPlaneController {
   }
 
   stopSecureTunnel(): Promise<DesktopRuntimeState> {
+    this.#maintenance.requestStop();
     if (this.#routingEnabled()) {
       this.#routeDesiredRunning = false;
       this.#cancelRouteLaunchTimer();
     }
     return this.#enqueue(async () => {
       this.#externalApprovalBroker.cancelAll("tunnel-stop");
+      try {
       if (this.#routingEnabled()) {
         await this.#stopControlPlaneRouting(
           "Operator stopped Secure MCP Tunnel.",
@@ -1889,6 +1858,7 @@ export class ControlPlaneController {
       } else {
         await this.#secureTunnel.stop();
       }
+      } finally { await this.#maintenance.flushRequestedIntent(); }
       this.#emit();
       return this.state();
     });
@@ -2176,12 +2146,31 @@ export class ControlPlaneController {
     }));
   }
 
-  taskWorkspaceSnapshot(offset = 0, limit = 64): DesktopTaskWorkspaceSnapshot {
-    return this.#taskRegistry.snapshot(offset, limit);
+  taskWorkspaceSnapshot(offset = 0, limit = 64, archiveFilter?: DesktopTaskArchiveFilter, search?: DesktopTaskWorkspaceSearch): DesktopTaskWorkspaceSnapshot {
+    return this.#taskRegistry.snapshot(offset, limit, archiveFilter, search);
   }
 
-  taskDetail(taskId: string, messageLimit = 200, beforeSequence?: number): DesktopTaskDetail {
+  organizeTasks(input: DesktopTaskOrganizationCommand): DesktopTaskOrganizationResult {
+    return this.#taskRegistry.organizeTasks(input, taskId => (this.#activeActivityCountByTask.get(taskId) ?? 0) > 0);
+  }
+
+  taskDetail(taskId: string, messageLimit = 200, beforeSequence?: number | string): DesktopTaskDetail {
     return this.#taskRegistry.detail(taskId, messageLimit, beforeSequence);
+  }
+
+  registerTaskRelatedConversation(taskId: string, input: Parameters<TaskRegistry["registerRelatedConversation"]>[1]) {
+    return this.#taskRegistry.registerRelatedConversation(taskId, input);
+  }
+
+  taskHistorySource(taskId: string, sourceTaskId: string): ReturnType<TaskRegistry["taskHistorySource"]> {
+    return this.#taskRegistry.taskHistorySource(taskId, sourceTaskId);
+  }
+
+  taskSummaryMessages(taskId: string, summaryId: string, afterSequence = 0, limit = 100) {
+    const messages = this.#taskRegistry.contextSummaries.messages(taskId, summaryId, undefined, afterSequence, limit);
+    const last = messages.at(-1)?.sequence;
+    const more = last !== undefined && this.#taskRegistry.contextSummaries.messages(taskId, summaryId, undefined, last, 1).length > 0;
+    return { taskId, summaryId, summary: this.#taskRegistry.contextSummaries.get(taskId, summaryId), messages, nextAfterSequence: more ? last! : null };
   }
 
   taskCoordinationInbox(
@@ -2196,29 +2185,19 @@ export class ControlPlaneController {
     return this.#taskRegistry.addUserMessage(taskId, content);
   }
 
+  taskContinuation() { return this.#taskContinuation; }
+  taskAttachments() { return this.#taskRegistry.attachmentStore(); }
+  addTaskUserMessageWithAttachments(input: Parameters<TaskRegistry["addUserMessageWithAttachments"]>[0]) {
+    return this.#taskRegistry.addUserMessageWithAttachments(input);
+  }
+
   ownedProcesses(): readonly ControlPlaneOwnedProcess[] {
-    const tunnelProcessId = this.#secureTunnel.state().processId;
-    const runtimeProcesses = this.#runtime?.listOwnedProcesses() ?? [];
-    return [
-      ...(tunnelProcessId === null
-        ? []
-        : [
-            {
-              processId: tunnelProcessId,
-              role: "tunnel" as const,
-              label: "Secure MCP Tunnel",
-            },
-          ]),
-      ...runtimeProcesses,
-    ].filter(
-      (entry, index, entries) =>
-        entries.findIndex(
-          (candidate) => candidate.processId === entry.processId,
-        ) === index,
-    );
+    return ownedControlPlaneProcesses(this.#secureTunnel.state().processId, this.#runtime?.listOwnedProcesses() ?? []);
   }
 
   async shutdown(): Promise<void> {
+    const continuationClosed = this.#taskContinuation.close();
+    this.#maintenance.stop();
     this.#gemini.cancelPendingOperations();
     if (this.#routingEnabled()) {
       this.#routeDesiredRunning = false;
@@ -2228,6 +2207,7 @@ export class ControlPlaneController {
       await this.#stopNow();
       await this.#secureTunnel.shutdown();
       await this.#gemini.shutdown();
+      await continuationClosed;
       this.#taskRegistry.close();
     });
   }
@@ -2236,6 +2216,7 @@ export class ControlPlaneController {
     interactive: boolean,
     force = false,
   ): Promise<void> {
+    if (!await this.#maintenance.allowsExternalTraffic()) return;
     if (!force && !this.#settings.secureTunnelAutoStart) {
       return;
     }
@@ -2386,7 +2367,13 @@ export class ControlPlaneController {
     return this.#runtime?.trafficStatus() ?? null;
   }
 
+  assertCutoverReadyForCutover(): void {
+    this.#runtime?.assertCutoverReady();
+  }
+
   quiesceForCutover(): GatewayTrafficStatus | null {
+    this.assertCutoverReadyForCutover();
+    this.#taskContinuation.suspend();
     return this.#runtime?.quiesceTraffic() ?? null;
   }
 
@@ -2405,6 +2392,12 @@ export class ControlPlaneController {
     return await runtime.waitForTrafficIdle(expectedGeneration, timeoutMs);
   }
 
+  async applyToolDefinitionsUpdate(prepare: ControllerToolDefinitionsUpdate): Promise<void> {
+    const runtime = this.#runtime;
+    if (runtime === null) throw new RuntimeError("PROCESS_FAILED", "Gateway must be running for a tool-definition update.", 409);
+    await applyControllerToolDefinitionsUpdate(runtime, this.#taskRegistry, prepare);
+  }
+
   resumeGatewayAfterCutover(expectedGeneration: number): GatewayTrafficStatus {
     const runtime = this.#runtime;
     if (runtime === null) {
@@ -2414,7 +2407,13 @@ export class ControlPlaneController {
         409,
       );
     }
-    return runtime.resumeTraffic(expectedGeneration);
+    const traffic = runtime.resumeTraffic(expectedGeneration);
+    this.#taskContinuation.activate();
+    return traffic;
+  }
+
+  maintenanceConnectionIntentForHandoff(): "resume" | "stopped" {
+    return this.#maintenance.connectionDesired ? "resume" : "stopped";
   }
 
   externalRouteDesiredForCutover(): boolean {
@@ -2445,7 +2444,9 @@ export class ControlPlaneController {
       );
     }
 
+    this.assertCutoverReadyForCutover();
     const externalRouteDesired = this.externalRouteDesiredForCutover();
+    this.#taskContinuation.suspend();
     await this.#gemini.suspend();
     if (this.#routingEnabled()) {
       await this.#stopControlPlaneRouting(
@@ -2494,6 +2495,7 @@ export class ControlPlaneController {
   }
 
   async snapshotForCutover(): Promise<unknown> {
+    this.assertCutoverReadyForCutover();
     return {
       schemaVersion: "scr.runtime-cutover-snapshot/v1",
       state: this.state(),
@@ -2526,6 +2528,8 @@ export class ControlPlaneController {
       );
     }
 
+    // A newly validated promotion explicitly resumes this candidate; a later Stop still wins.
+    this.#maintenance.requestStart(externalRouteDesired);
     this.#passiveCutoverCandidate = false;
     this.#promotedCutoverCheckpointId = checkpointId;
     try {
@@ -2598,6 +2602,8 @@ export class ControlPlaneController {
     };
   }
   async #publishGatewayConnection(): Promise<void> {
+    const continuationEpoch = this.#taskContinuation.activationEpoch;
+    if (!this.#maintenance.connectionDesired || !await this.#maintenance.allowsExternalTraffic()) return;
     if (
       this.#passiveCutoverCandidate || this.#runtime === null ||
       this.#bearerToken === null || this.#onAuthoritativeGatewayConnection === undefined
@@ -2612,6 +2618,7 @@ export class ControlPlaneController {
         console.warn("The existing Gemini local pairing could not follow the current Gateway connection.");
       }),
     ]);
+    this.#taskContinuation.activate(continuationEpoch);
   }
 
   async #startNow(publishConnection = true): Promise<void> {
@@ -2637,9 +2644,14 @@ export class ControlPlaneController {
       const runtime = await startGatewayRuntime({
         bearerToken: token,
         workspaceRoot: this.#settings.workspaceRoot,
+        ...skillHubGatewayOptions(this.#settings.skillHubs),
         host: "127.0.0.1",
         port: 0,
         auditPath: this.#auditPath,
+        // Promotion can create a Gateway after clearing the passive flag. This
+        // candidate still must not recover runs owned by the previous host.
+        recoverStaleRunsOnStartup:
+          !this.#passiveCutoverCandidate && this.#promotedCutoverCheckpointId === null,
         nativeAgentPath: this.#nativeAgentPath,
         runCompletionNotificationsEnabled:
           this.#runCompletionNotificationsEnabled,
@@ -2652,7 +2664,6 @@ export class ControlPlaneController {
           this.#authorizeExternalTool(request),
         onExternalToolActivity: (event) =>
           this.#handleExternalToolActivity(event),
-        normalizeExternalToolInput: (request) => normalizeTaskBoundToolInput(this.#taskRegistry, this.#settings.workspaceRoot, request),
         ...createTaskGatewaySessionCallbacks(this.#taskRegistry),
         onExternalToolRejected: () => this.#signalExternalToolRejection(),
         additionalToolDefinitionsFactory: ({ workspaceId, workspaceRoot }) =>
@@ -2692,8 +2703,11 @@ export class ControlPlaneController {
       this.#runtime = runtime;
       this.#credentialGeneration += 1;
       this.#phase = "running";
-      this.#errorMessage = await this.#projectWorkspaces.restoreRuntimeSelection(runtime);
+      const skillHubErrors = await registerSkillHubWorkspaces(runtime, this.#settings.skillHubs);
+      const workspaceError = await this.#projectWorkspaces.restoreRuntimeSelection(runtime);
+      this.#errorMessage = [workspaceError, ...skillHubErrors].filter(Boolean).join("\n") || null;
       if (publishConnection) await this.#publishGatewayConnection();
+      await this.#maintenance.allowsExternalTraffic();
     } catch (error) {
       this.#bearerToken = null;
       this.#runtime = null;
@@ -2705,6 +2719,7 @@ export class ControlPlaneController {
   }
 
   async #stopNow(): Promise<void> {
+    this.#taskContinuation.suspend();
     if (this.#runtime !== null) this.#phase = "stopping";
     await this.#gemini.suspend();
     this.#externalApprovalBroker.cancelAll("runtime-stop");

@@ -65,7 +65,7 @@ function normalizeTestPath(value) {
   ) {
     throw new Error(`Task-panel test path is not canonical: ${value}.`);
   }
-  if (!value.endsWith(".test.ts")) {
+  if (!/\.test\.tsx?$/u.test(value)) {
     throw new Error(
       `Task-panel test path is not a TypeScript test file: ${value}.`,
     );

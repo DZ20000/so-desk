@@ -1,4 +1,7 @@
+import { createTaskContinuationApi } from "../../desktop/src/task-continuation-api.js";
 import { invoke } from "@tauri-apps/api/core";
+import { installTauriWindowChrome } from "./window-chrome.js";
+import { installTauriTaskWindowsBridge, isTaskWindowLabel } from "./task-windows.js";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -22,8 +25,16 @@ import type {
   DesktopRunRecord,
   DesktopRunSummary,
   DesktopRuntimeState,
+  DesktopTaskAttachmentCapabilities,
+  DesktopTaskAttachmentBatch,
+  DesktopTaskAttachmentInspection,
+  DesktopTaskUserMessageWithAttachmentsInput,
   DesktopTaskDetail,
   DesktopTaskWorkspaceSnapshot,
+  DesktopTaskWorkspaceSearch,
+  DesktopTaskArchiveFilter,
+  DesktopTaskOrganizationCommand,
+  DesktopTaskOrganizationResult,
   TaskCoordinationOperatorInbox,
   DesktopSecureTunnelAutomationInput,
   DesktopSecureTunnelConfigurationInput,
@@ -55,14 +66,15 @@ async function control<T>(
   params: Readonly<Record<string, unknown>> = {},
 ): Promise<T> {
   return await invoke<T>(
-    rendererPreflight ? "renderer_preflight_control_call" : "control_call",
+    rendererPreflight ? "renderer_preflight_control_call" : isTaskWindowLabel(currentWindow.label) ? "task_window_control_call" : "control_call",
     { method, params },
   );
 }
 
-async function applyTauriUiScale(scale: TauriUiScale): Promise<void> {
+export async function applyTauriUiScale(scale: TauriUiScale): Promise<void> {
   requestedUiScale = scale;
-  await getCurrentWebview().setZoom(scale);
+  if (isTaskWindowLabel(currentWindow.label)) await invoke("task_window_set_ui_scale", { scale });
+  else await getCurrentWebview().setZoom(scale);
 }
 
 function installDisplayScaleRecovery(): void {
@@ -73,7 +85,7 @@ function installDisplayScaleRecovery(): void {
   void currentWindow
     .onScaleChanged(() => {
       window.setTimeout(() => {
-        void getCurrentWebview().setZoom(requestedUiScale);
+        void applyTauriUiScale(requestedUiScale);
       }, 0);
     })
     .catch(() => {
@@ -83,6 +95,7 @@ function installDisplayScaleRecovery(): void {
 
 export function createTauriSovereignApi(): SovereignDesktopApi {
   return {
+    ...createTaskContinuationApi((method, params) => control(method, params)),
     getState: () => control<DesktopRuntimeState>("state.get"),
     chooseWorkspace: () => control<DesktopRuntimeState>("workspace.choose"),
     readProjectWorkspaces: (projectId) => control<DesktopProjectWorkspaces>("project.workspaces.read", { projectId }),
@@ -114,13 +127,22 @@ export function createTauriSovereignApi(): SovereignDesktopApi {
     getRun: (runId: string) => control<DesktopRunRecord>("runs.get", { runId }),
     cancelRun: (runId: string) =>
       control<DesktopRunRecord>("runs.cancel", { runId }),
-    getTaskWorkspace: (offset = 0, limit = 64) =>
+    cancelElevation: (requestId, stopRunning = false, taskId) =>
+      control<import("@sovereign/control-plane-contract").ElevationRequestView>("elevation.cancel", { requestId, stopRunning, ...(taskId === undefined ? {} : { taskId }) }),
+    getTaskWorkspace: (offset = 0, limit = 64, archiveFilter?: DesktopTaskArchiveFilter, search?: DesktopTaskWorkspaceSearch) =>
       control<DesktopTaskWorkspaceSnapshot>("tasks.snapshot", {
         offset,
         limit,
+        archiveFilter,
+        query: search?.query,
+        searchMode: search?.searchMode,
+        cursor: search?.cursor,
       }),
-    getTaskDetail: (taskId: string, messageLimit = 200, beforeSequence?: number) =>
-      control<DesktopTaskDetail>("tasks.get", { taskId, messageLimit, ...(beforeSequence === undefined ? {} : { beforeSequence }) }),
+    organizeTasks: (input: DesktopTaskOrganizationCommand) =>
+      control<DesktopTaskOrganizationResult>("tasks.organize", input),
+    getTaskDetail: (taskId: string, messageLimit = 200, beforeSequence?: number | string) =>
+      control<DesktopTaskDetail>("tasks.get", { taskId, messageLimit, ...(beforeSequence === undefined ? {} : typeof beforeSequence === "string" ? { beforeCursor: beforeSequence } : { beforeSequence }) }),
+    openRelatedConversation: (taskId, url) => control<void>("tool.invoke", { toolName: "tasks.related.open", input: { taskId, url } }),
     getTaskCoordinationInbox: (
       taskId: string,
       beforeSequence?: number,
@@ -132,10 +154,24 @@ export function createTauriSovereignApi(): SovereignDesktopApi {
       ),
     sendTaskUserMessage: (taskId: string, content: string) =>
       control<DesktopTaskDetail>("tasks.message.user", { taskId, content }),
+    getTaskAttachmentCapabilities: () =>
+      control<DesktopTaskAttachmentCapabilities>("tasks.attachments.capabilities"),
+    chooseTaskAttachments: (taskId: string) =>
+      control<DesktopTaskAttachmentBatch>("tasks.attachments.choose", { taskId }),
+    pasteTaskAttachments: (taskId: string) =>
+      control<DesktopTaskAttachmentBatch>("tasks.attachments.paste", { taskId }),
+    previewTaskImage: (taskId: string, attachmentId: string, offsetBytes = 0, sourceTaskId?: string) =>
+      control<import("@sovereign/control-plane-contract").TaskImagePreview>("tasks.attachments.preview-image", { taskId, attachmentId, offsetBytes, ...(sourceTaskId === undefined ? {} : { sourceTaskId }) }),
+    inspectTaskAttachments: (taskId: string, attachmentIds: readonly string[], sourceTaskId?: string) =>
+      control<readonly DesktopTaskAttachmentInspection[]>("tasks.attachments.inspect", { taskId, attachmentIds, ...(sourceTaskId === undefined ? {} : { sourceTaskId }) }),
+    sendTaskUserMessageWithAttachments: (input: DesktopTaskUserMessageWithAttachmentsInput) =>
+      control<DesktopTaskDetail>("tasks.message.user.with-attachments", { ...input }),
+    listModels: () => control("model.list", {}),
+    sendModelText: (model: string, text: string) => control("model.text", { model, text }),
     invokeTool: <T = unknown>(
       toolName: DesktopDirectToolName,
       input: Readonly<Record<string, unknown>>,
-    ) => control<T>("tool.invoke", { toolName, input }),
+    ) => toolName === "tasks.get" ? control<T>("tasks.get", { ...input }) : control<T>("tool.invoke", { toolName, input }),
     copyConnectionBundle: () =>
       invoke<DesktopConnectionCopyResult>("copy_connection_bundle"),
     getGeminiConnection: () => control<DesktopGeminiConnectionStatus>("gemini.connection.read"),
@@ -274,4 +310,6 @@ export function installTauriSovereignBridge(): void {
     writable: false,
   });
   installDisplayScaleRecovery();
+  installTauriWindowChrome();
+  installTauriTaskWindowsBridge();
 }
