@@ -1,0 +1,20 @@
+@layer pages {
+  .tasks-batch-dialog { width: min(480px, calc(100vw - 32px)); max-width: 100%; }
+  .tasks-batch-intro, .tasks-batch-note { color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-small); }
+  .tasks-batch-list { display: grid; gap: 12px; margin-block: 16px; padding: 0; list-style: none; max-height: min(36vh, 360px); overflow: auto; scrollbar-gutter: stable; }
+  .tasks-batch-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--line-control); border-radius: var(--r-sm); min-width: 0; }
+  .tasks-batch-item > .sv-checkbox { flex: 1; min-width: 0; }
+  .tasks-batch-item .sv-checkbox-label { overflow-wrap: anywhere; }
+  .tasks-batch-item-text { display: grid; gap: 4px; min-width: 0; flex: 1; }
+  .tasks-batch-item-title { color: var(--fg-primary); font-size: var(--text-body); font-weight: var(--weight-strong); overflow-wrap: anywhere; }
+  .tasks-batch-item-meta { color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); overflow-wrap: anywhere; }
+  .tasks-batch-item > .tasks-batch-item-meta { flex: 0 0 100%; padding-inline-start: 28px; }
+  .tasks-batch-content { display: grid; gap: 8px; font-size: var(--text-body); }
+  .tasks-batch-input { min-height: 100px; max-height: 200px; width: 100%; padding: 10px 12px; border: 1px solid var(--line-control); border-radius: var(--r-sm); resize: vertical; background: var(--bg-plane); color: var(--fg-primary); font: inherit; line-height: var(--leading-reading); }
+  .tasks-batch-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tasks-batch-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
+  .tasks-batch-footer > span { flex: 1; color: var(--fg-secondary); font-size: var(--text-caption); }
+  .tasks-batch-result-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .tasks-batch-sent-text { margin-top: 12px; color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); }
+  .tasks-batch-sent-text p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; margin-top: 8px; }
+}

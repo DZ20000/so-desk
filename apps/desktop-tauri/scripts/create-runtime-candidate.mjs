@@ -73,9 +73,14 @@ function normalizeCandidateOptions(options) {
     "minimumShellVersion",
     "runtimeProtocolVersion",
     "createdAtUnixMs",
+    "activationScope",
   ]);
   for (const key of Object.keys(options)) {
     if (!allowed.has(key)) fail(`Unknown Runtime candidate option: ${key}`);
+  }
+  const scoped = Object.hasOwn(options, "activationScope");
+  if (scoped && options.activationScope !== "tool-definitions") {
+    fail("Runtime candidate activation scope must be tool-definitions when supplied.");
   }
   const releaseId = requireBoundedString(options.releaseId, "Release ID", 256);
   const keyId = requireBoundedString(options.keyId, "Signing key ID", 256);
@@ -114,6 +119,7 @@ function normalizeCandidateOptions(options) {
     keyId,
     outputPath,
     minimumShellVersion,
+    ...(scoped ? { activationScope: options.activationScope } : {}),
     runtimeProtocolVersion: requirePositiveSafeInteger(
       options.runtimeProtocolVersion,
       "Runtime protocol version",
@@ -136,6 +142,7 @@ function parseArguments(argv) {
     "--minimum-shell-version",
     "--runtime-protocol-version",
     "--created-at-unix-ms",
+    "--activation-scope",
   ]);
   const values = new Map();
   for (let index = 0; index < argv.length; index += 2) {
@@ -192,6 +199,7 @@ function parseArguments(argv) {
     keyId,
     outputPath: resolve(values.get("--output")),
     minimumShellVersion,
+    ...(values.has("--activation-scope") ? { activationScope: values.get("--activation-scope") } : {}),
     runtimeProtocolVersion: parsePositiveInteger(
       values.get("--runtime-protocol-version"),
       "Runtime protocol version",
@@ -299,6 +307,7 @@ export async function createRuntimeCandidate(options) {
     createdAtUnixMs: candidate.createdAtUnixMs,
     minimumShellVersion: candidate.minimumShellVersion,
     runtimeProtocolVersion: candidate.runtimeProtocolVersion,
+    ...(candidate.activationScope === "tool-definitions" ? { activationScope: candidate.activationScope } : {}),
     component: {
       path: RUNTIME_HOST_FILE,
       size: runtimeBytes.byteLength,

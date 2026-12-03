@@ -13,8 +13,14 @@ import { assertOutputCapacity, BoundedOutputBuffer, outputRetention, runOutputRa
 import { sanitizedChildEnvironment } from "./process-environment.js";
 
 const PROCESS_TREE_STARTUP_GRACE_MS = 1_500;
+const PROCESS_EXIT_OUTPUT_GRACE_MS = 500;
+
+function processExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
 
 function terminateProcessTree(child: ChildProcess, delayMs = 0): void {
+  if (processExited(child)) return;
   if (delayMs > 0) {
     setTimeout(() => terminateProcessTree(child), delayMs);
     return;
@@ -28,6 +34,8 @@ function terminateProcessTree(child: ChildProcess, delayMs = 0): void {
   const maxAttempts = 6;
 
   const attempt = (attemptIndex: number): void => {
+    // A launcher can exit while descendants retain its pipes. Never use its stale PID.
+    if (processExited(child)) return;
     const pid = child.pid;
     if (pid === undefined) {
       if (attemptIndex + 1 >= maxAttempts) {
@@ -113,6 +121,8 @@ interface ActiveProcessRun {
   timer: NodeJS.Timeout;
   timedOut: boolean;
   settled: boolean;
+  exitedAt: string | null;
+  outputDetached: boolean;
   readonly completion: Promise<void>;
   readonly resolveCompletion: () => void;
   readonly changeWaiters: Set<() => void>;
@@ -166,12 +176,13 @@ export class ManagedRunManager {
     store: RunStore,
     maxOutputBytes: number,
     onCompleted?: ManagedRunCompletionHandler,
+    recoverStaleRunsOnStartup = true,
   ) {
     assertOutputCapacity(maxOutputBytes);
     this.#store = store;
     this.#maxOutputBytes = maxOutputBytes;
     this.#onCompleted = onCompleted;
-    this.#store.interruptActive();
+    if (recoverStaleRunsOnStartup) this.#store.interruptActive();
   }
 
   start(request: ManagedProcessRequest): RunRecord {
@@ -241,12 +252,15 @@ export class ManagedRunManager {
       timer: setTimeout(() => undefined, 0),
       timedOut: false,
       settled: false,
+      exitedAt: null,
+      outputDetached: false,
       completion,
       resolveCompletion,
       changeWaiters: new Set(),
     };
     clearTimeout(active.timer);
     active.timer = setTimeout(() => {
+      if (processExited(active.child)) return;
       active.timedOut = true;
       terminateProcessTree(active.child);
     }, request.timeoutMs);
@@ -267,15 +281,17 @@ export class ManagedRunManager {
     child.once("error", (error) => {
       this.#finalize(active, "failed", null, null, error.message);
     });
+    child.once("exit", (exitCode, signal) => {
+      active.exitedAt = nowIso();
+      clearTimeout(active.timer);
+      // Ordinary pipes close after their buffered output drains. Inherited handles
+      // must not keep an already exited launcher running indefinitely.
+      active.timer = setTimeout(() => {
+        this.#finishProcess(active, exitCode, signal, true);
+      }, PROCESS_EXIT_OUTPUT_GRACE_MS);
+    });
     child.once("close", (exitCode, signal) => {
-      const state: RunState = active.timedOut
-        ? "timed-out"
-        : active.record.cancelRequested
-          ? "cancelled"
-          : exitCode === 0
-            ? "succeeded"
-            : "failed";
-      this.#finalize(active, state, exitCode, signal, null);
+      this.#finishProcess(active, exitCode, signal);
     });
 
     return this.#snapshot(active);
@@ -293,10 +309,14 @@ export class ManagedRunManager {
     });
   }
 
+  hasPendingWork(): boolean {
+    return this.#active.size > 0 || this.#pendingCompletions.size > 0;
+  }
+
   activeProcesses(): readonly ManagedRunProcessSummary[] {
     return [...this.#active.values()].flatMap((active) => {
       const processId = active.child.pid;
-      return processId === undefined
+      return processId === undefined || processExited(active.child)
         ? []
         : [{
             runId: active.record.id,
@@ -369,6 +389,10 @@ export class ManagedRunManager {
     if (active === undefined) {
       return this.#store.get(runId);
     }
+    if (processExited(active.child)) {
+      this.#finishProcess(active, active.child.exitCode, active.child.signalCode, true);
+      return this.#snapshot(active);
+    }
     if (active.record.cancelRequested) {
       return this.#snapshot(active);
     }
@@ -393,6 +417,10 @@ export class ManagedRunManager {
 
     const activeRuns = [...this.#active.values()];
     for (const active of activeRuns) {
+      if (processExited(active.child)) {
+        this.#finishProcess(active, active.child.exitCode, active.child.signalCode, true);
+        continue;
+      }
       if (!active.record.cancelRequested) {
         active.record = { ...active.record, cancelRequested: true };
         this.#store.update(this.#snapshot(active));
@@ -448,9 +476,29 @@ export class ManagedRunManager {
       ...active.record,
       stdout: active.stdout.text(),
       stderr: active.stderr.text(),
-      outputTruncated: active.stdout.truncated() || active.stderr.truncated(),
-      metadata: { ...active.record.metadata, outputRetention: outputRetention(active.stdout, active.stderr) },
+      outputTruncated: active.stdout.truncated() || active.stderr.truncated() || active.outputDetached,
+      metadata: { ...active.record.metadata,
+        ...(active.outputDetached ? { outputClosedAfterProcessExit: true } : {}),
+        outputRetention: outputRetention(active.stdout, active.stderr) },
     };
+  }
+
+  #finishProcess(
+    active: ActiveProcessRun,
+    exitCode: number | null,
+    signal: NodeJS.Signals | null,
+    closeInheritedOutput = false,
+  ): void {
+    if (active.settled) return;
+    if (closeInheritedOutput) {
+      const streams = [active.child.stdout, active.child.stderr];
+      active.outputDetached = streams.some(stream => stream !== null && !stream.readableEnded && !stream.destroyed);
+      for (const stream of streams) stream?.destroy();
+    }
+    const state: RunState = active.timedOut
+      ? "timed-out"
+      : active.record.cancelRequested ? "cancelled" : exitCode === 0 ? "succeeded" : "failed";
+    this.#finalize(active, state, exitCode, signal, null);
   }
 
   #finalize(
@@ -465,7 +513,7 @@ export class ManagedRunManager {
     }
     active.settled = true;
     clearTimeout(active.timer);
-    const completedAt = nowIso();
+    const completedAt = active.exitedAt ?? nowIso();
     active.stdout.finish();
     if (errorMessage !== null) active.stderr.append(Buffer.from(`\n${errorMessage}`, "utf8"));
     active.stderr.finish();

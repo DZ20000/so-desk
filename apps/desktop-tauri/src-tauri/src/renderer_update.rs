@@ -1,3 +1,10 @@
+#[path = "renderer_update_navigation.rs"]
+mod navigation;
+pub use navigation::navigation_allowed;
+use navigation::{is_builtin_renderer_navigation, navigate_webview_window};
+#[cfg(test)]
+use navigation::webview_navigation_url;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -22,6 +29,8 @@ use tauri::{
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
+#[path = "renderer_update/document_response.rs"]
+mod document_response;
 #[path = "renderer_update/release_guard.rs"]
 mod release_guard;
 use release_guard::verify_renderer_release_guard;
@@ -282,6 +291,7 @@ struct ManagerState {
     persisted: PersistedState,
     installed: BTreeMap<String, InstalledRendererRelease>,
     preflight_waits: HashMap<String, PreflightWait>,
+    task_windows: HashMap<String, Option<String>>,
     preflight_receipts: HashMap<String, PreflightReceipt>,
     activation: Option<ActivationGuard>,
     handoff: Option<RendererHandoff>,
@@ -1716,10 +1726,7 @@ fn renderer_root(app: &AppHandle) -> Result<PathBuf, String> {
             return Ok(PathBuf::from(value));
         }
     }
-    app.path()
-        .app_data_dir()
-        .map(|path| path.join(RENDERER_ROOT_DIRECTORY))
-        .map_err(|error| format!("Could not resolve renderer update storage: {error}"))
+    Ok(crate::user_profile::path(app).join(RENDERER_ROOT_DIRECTORY))
 }
 
 fn renderer_trust_path(_app: &AppHandle) -> Result<PathBuf, String> {
@@ -1794,6 +1801,7 @@ impl RendererUpdateManager {
             Ok(value) => (value, false),
             Err(error) => (quarantine_corrupt_state_journal(&root, error)?, true),
         };
+        let initialize_trusted_journal = !trusted_keys.is_empty() && persisted.sha256.is_none();
         let (installed, problems) = load_installed_releases(&root, &trusted_keys)?;
         let problem = if problems.is_empty() {
             None
@@ -1805,8 +1813,13 @@ impl RendererUpdateManager {
             persisted,
             &installed,
             problem,
-            recovered_from_corrupt_journal,
+            recovered_from_corrupt_journal || initialize_trusted_journal,
         )?;
+        let persisted = if initialize_trusted_journal && persisted.sha256.is_none() {
+            persist_state_journal(&root, &persisted, None, None, None)?
+        } else {
+            persisted
+        };
         Ok(Self {
             inner: Arc::new(RendererUpdateInner {
                 root,
@@ -1818,6 +1831,7 @@ impl RendererUpdateManager {
                     persisted,
                     installed,
                     preflight_waits: HashMap::new(),
+                    task_windows: HashMap::new(),
                     preflight_receipts: HashMap::new(),
                     activation: None,
                     handoff: None,
@@ -2131,90 +2145,6 @@ fn valid_activation_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn renderer_navigation_query_allowed(webview_label: &str, url: &Url) -> bool {
-    let pairs = url
-        .query_pairs()
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-    if pairs.is_empty() {
-        return true;
-    }
-    if webview_label == "main" {
-        return pairs.len() == 1
-            && pairs[0].0 == "rendererActivation"
-            && valid_activation_id(&pairs[0].1);
-    }
-    if webview_label.starts_with("renderer-preflight-") && webview_label.len() <= 128 {
-        return pairs.len() == 2
-            && pairs
-                .iter()
-                .any(|(name, value)| name == "rendererPreflight" && value == "1")
-            && pairs
-                .iter()
-                .any(|(name, value)| name == "preflightLabel" && value == webview_label);
-    }
-    false
-}
-
-fn is_builtin_renderer_navigation(webview_label: &str, url: &Url) -> bool {
-    let production_local = (url.scheme() == "http" || url.scheme() == "https")
-        && url.host_str() == Some("tauri.localhost")
-        && url.port().is_none();
-    let custom_protocol_local =
-        url.scheme() == "tauri" && url.host_str() == Some("localhost") && url.port().is_none();
-    let development_local = cfg!(debug_assertions)
-        && url.scheme() == "http"
-        && url.host_str() == Some("127.0.0.1")
-        && url.port() == Some(1430);
-    (production_local || custom_protocol_local || development_local)
-        && matches!(url.path(), "/" | "/index.html")
-        && renderer_navigation_query_allowed(webview_label, url)
-}
-
-fn is_custom_renderer_navigation(webview_label: &str, url: &Url) -> bool {
-    let native_protocol = url.scheme() == RENDERER_PROTOCOL_SCHEME
-        && url.host_str() == Some("localhost")
-        && url.port().is_none();
-    let windows_protocol = url.scheme() == "http"
-        && url.host_str() == Some(RENDERER_WINDOWS_PROTOCOL_HOST)
-        && url.port().is_none();
-    (native_protocol || windows_protocol)
-        && parse_protocol_path(url.path()).is_ok_and(|(_, component)| component == "index.html")
-        && renderer_navigation_query_allowed(webview_label, url)
-}
-
-pub fn navigation_allowed(webview_label: &str, url: &Url) -> bool {
-    if webview_label == "main" {
-        return is_builtin_renderer_navigation(webview_label, url)
-            || is_custom_renderer_navigation(webview_label, url);
-    }
-    if webview_label.starts_with("renderer-preflight-") && webview_label.len() <= 128 {
-        return is_custom_renderer_navigation(webview_label, url);
-    }
-    true
-}
-
-fn webview_navigation_url(url: Url) -> Result<Url, String> {
-    #[cfg(windows)]
-    if url.scheme() == RENDERER_PROTOCOL_SCHEME {
-        if url.host_str() != Some("localhost") || url.port().is_some() {
-            return Err("Renderer navigation URL is not canonical.".into());
-        }
-        let mut translated = Url::parse(&format!("http://{RENDERER_WINDOWS_PROTOCOL_HOST}/"))
-            .map_err(|error| format!("Could not construct renderer WebView URL: {error}"))?;
-        translated.set_path(url.path());
-        translated.set_query(url.query());
-        translated.set_fragment(url.fragment());
-        return Ok(translated);
-    }
-    Ok(url)
-}
-
-fn navigate_webview_window(window: &tauri::WebviewWindow, url: Url) -> Result<(), String> {
-    window
-        .navigate(webview_navigation_url(url)?)
-        .map_err(|error| error.to_string())
-}
 
 fn protocol_error(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     Response::builder()
@@ -2274,11 +2204,29 @@ impl RendererUpdateManager {
         Ok(url)
     }
 
+    pub fn register_task_window(&self, label: &str) -> Result<Url, String> {
+        if !crate::task_window_policy::valid_label(label) { return Err("Task window label is invalid.".into()); }
+        let mut state = self.inner.state.lock().map_err(|_| "Renderer state is unavailable.")?;
+        if state.activation.is_some() || state.task_windows.len() >= 8 || state.task_windows.contains_key(label) {
+            return Err("The renderer is changing or the Task window limit was reached.".into());
+        }
+        let active = state.persisted.revision.active_release.clone();
+        let mut url = self.target_url(active.as_ref())?;
+        if active.is_none() { url.set_path("/index.html"); }
+        url.set_query(None); url.set_fragment(None);
+        state.task_windows.insert(label.to_string(), active.map(|release| release.release_id));
+        Ok(url)
+    }
+
+    pub fn unregister_task_window(&self, label: &str) {
+        self.inner.state.lock().unwrap_or_else(|error| error.into_inner()).task_windows.remove(label);
+    }
+
     pub fn navigation_authorized(&self, webview_label: &str, url: &Url) -> bool {
         if !navigation_allowed(webview_label, url) {
             return false;
         }
-        if webview_label != "main"
+        if webview_label != "main" && !crate::task_window_policy::valid_label(webview_label)
             && !(webview_label.starts_with("renderer-preflight-") && webview_label.len() <= 128)
         {
             return true;
@@ -2288,6 +2236,14 @@ impl RendererUpdateManager {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if crate::task_window_policy::valid_label(webview_label) {
+            let Some(expected) = state.task_windows.get(webview_label) else { return false; };
+            return match expected {
+                None => is_builtin_renderer_navigation(webview_label, url),
+                Some(expected) => parse_protocol_path(url.path()).is_ok_and(|(release, component)|
+                    release == *expected && component == "index.html"),
+            };
+        }
         let activation_query = url
             .query_pairs()
             .find(|(name, _)| name == "rendererActivation")
@@ -2363,6 +2319,8 @@ impl RendererUpdateManager {
                     .active_release
                     .as_ref()
                     .is_some_and(|release| release.release_id == release_id)
+            } else if let Some(expected) = state.task_windows.get(webview_label) {
+                expected.as_deref() == Some(release_id.as_str())
             } else {
                 state
                     .preflight_waits
@@ -2405,32 +2363,16 @@ impl RendererUpdateManager {
                 );
             }
         };
-        let mut builder = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type(&component.path))
-            .header("x-content-type-options", "nosniff")
-            .header("referrer-policy", "no-referrer")
-            .header("cross-origin-resource-policy", "same-origin")
-            .header(header::CONTENT_LENGTH, bytes.len().to_string());
-        if component.path.ends_with(".html") {
-            builder = builder
-                .header(header::CACHE_CONTROL, "no-store")
-                .header("content-security-policy", CSP_HEADER_VALUE);
-        } else {
-            builder = builder.header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
-        }
-        builder
-            .body(if request.method() == Method::HEAD {
-                Vec::new()
-            } else {
-                bytes
-            })
-            .unwrap_or_else(|_| {
+        match document_response::response(&component.path, bytes, request.method() == Method::HEAD) {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_failure(format!("Blocked renderer document {}: {error}", component.path));
                 protocol_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not build renderer response.",
+                    "Renderer document response could not be prepared.",
                 )
-            })
+            }
+        }
     }
 
     fn record_failure(&self, reason: impl Into<String>) {
@@ -2738,6 +2680,18 @@ impl RendererUpdateManager {
             }
             _ => return Err("Renderer readiness startup error is invalid.".into()),
         };
+
+        if crate::task_window_policy::valid_label(&label) {
+            let expected = self.inner.state.lock().map_err(|_| "Renderer state is unavailable.")?
+                .task_windows.get(&label).cloned().ok_or("The Task window is no longer registered.")?;
+            if expected != release_id || activation_id.is_some() ||
+                !self.navigation_authorized(&label, &window.url().map_err(|_| "The Task window URL is unavailable.")?) {
+                return Err("The Task window renderer identity is invalid.".into());
+            }
+            if let Some(error) = startup_error { return Err(bounded_error(error)); }
+            parse_ready_payload(payload)?;
+            return Ok(());
+        }
 
         if let Some(startup_error) = startup_error {
             let reason = bounded_error(format!("Renderer startup failed: {startup_error}"));

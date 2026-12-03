@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { PORTABLE_COMPONENTS, assertPublicBytes, assertReleasePath, validateReleaseManifest, writeVerifiedZip } from "./package-portable-zip.mjs";
 import { releaseRustFlags } from "./build-portable-release.mjs";
+import { MAINTENANCE_RESOURCES } from "./maintenance-resources.mjs";
 
 const commit = "a".repeat(40);
 const hash = "b".repeat(64);
@@ -24,11 +25,37 @@ function manifest() {
       shellWatchdog: { path: "shell-watchdog.mjs", sha256: hash },
       nativeAgent: { path: "native/bin/SovereignNativeAgent.exe", sha256: hash },
       tunnelClientBundled: false,
+      maintenance: Object.fromEntries(MAINTENANCE_RESOURCES.map((resource) => [
+        resource.key, { path: resource.path, sha256: hash },
+      ])),
     },
   };
 }
 
 test("accepts the exact public runtime manifest", () => validateReleaseManifest(manifest(), commit, "0.1.6"));
+
+test("accepts a legacy public package only when every maintenance component is absent", () => {
+  const value = manifest();
+  delete value.runtime.maintenance;
+  value.components = value.components.filter((component) => !MAINTENANCE_RESOURCES.some((resource) => resource.path === component.path));
+  value.totalBytes = value.components.length;
+  assert.doesNotThrow(() => validateReleaseManifest(value, commit, "0.1.6"));
+  value.components.push({ path: "maintenance-owner.mjs", bytes: 1, sha256: hash });
+  assert.throws(() => validateReleaseManifest(value, commit, "0.1.6"), /allowlist/);
+});
+
+test("rejects each incomplete or inconsistent maintenance descriptor", () => {
+  for (const resource of MAINTENANCE_RESOURCES) {
+    for (const mutate of [
+      (value) => { delete value.runtime.maintenance[resource.key]; },
+      (value) => { value.runtime.maintenance[resource.key].sha256 = "c".repeat(64); },
+      (value) => { value.runtime.maintenance[resource.key].path = "../" + resource.path; },
+    ]) {
+      const value = manifest(); mutate(value);
+      assert.throws(() => validateReleaseManifest(value, commit, "0.1.6"));
+    }
+  }
+});
 
 test("rejects dirty, mismatched, or private release metadata", () => {
   for (const mutate of [

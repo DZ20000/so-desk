@@ -1,282 +1,92 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DesktopTaskExecution, DesktopTaskListItem } from "../src/shared.js";
+import { compareTaskBoardTasks, taskBusinessUpdatedAt, taskBoardCounts, taskBoardLane, taskBoardState,
+  taskBoardStateDetail, taskCoordinationPendingLabel, taskHasCurrentAgentSession, taskHasLiveAgent } from "../src/renderer/task-board-model.js";
 
-import type { DesktopTaskListItem } from "../src/shared.js";
-import {
-  compareTaskBoardTasks,
-  taskBoardCounts,
-  taskBoardLane,
-  taskBoardState,
-  taskBoardStateDetail,
-  taskBoardStateLabel,
-  taskCoordinationPendingLabel,
-  taskHasCurrentAgentSession,
-  taskHasLiveAgent,
-  taskMatchesBoardLane,
-} from "../src/renderer/task-board-model.js";
-
-function task(
-  overrides: Partial<DesktopTaskListItem> = {},
-): DesktopTaskListItem {
-  return {
-    id: overrides.id ?? "task-1",
-    title: overrides.title ?? "Task",
-    category: overrides.category ?? "development",
-    status: overrides.status ?? "running",
-    source: overrides.source ?? "agent",
-    summaryPreview: overrides.summaryPreview ?? "Summary",
-    currentStep: overrides.currentStep ?? "Current step",
-    progress: overrides.progress ?? { current: 1, total: 2, label: "Progress" },
-    agent: overrides.agent ?? {
-      id: "agent-1",
-      name: "Agent",
-      presence: "online",
-      lastHeartbeatAt: "2026-09-01T10:00:00.000Z",
-    },
-    lastActivityLabel: overrides.lastActivityLabel ?? null,
-    lastActivityAt: overrides.lastActivityAt ?? "2026-09-01T10:00:00.000Z",
-    unreadUserMessageCount: overrides.unreadUserMessageCount ?? 0,
-    coordinationPendingCount: overrides.coordinationPendingCount ?? 0,
-    messageCount: overrides.messageCount ?? 0,
-    updatedAt: overrides.updatedAt ?? "2026-09-01T10:00:00.000Z",
-  };
+const NOW = Date.parse("2026-11-30T08:01:00.000Z");
+function execution(patch: Partial<DesktopTaskExecution> = {}): DesktopTaskExecution {
+  return { id: "round-1", agentId: "agent-1", source: "observed-tools", nativeTurnId: null, state: "running", reason: null,
+    startedAt: new Date(NOW - 60_000).toISOString(), elapsedMs: 0, runningSince: new Date(NOW - 60_000).toISOString(),
+    runningUntil: new Date(NOW + 240_000).toISOString(), lastObservedAt: new Date(NOW).toISOString(), endedAt: null, ...patch };
 }
+function task(patch: Partial<DesktopTaskListItem> = {}): DesktopTaskListItem {
+  return { id: "task-1", title: "Task", category: "development", status: "running", source: "agent", summaryPreview: "", currentStep: "",
+    progress: { current: null, total: null, label: null }, agent: { id: "agent-1", name: "Agent", presence: "online", lastHeartbeatAt: new Date(NOW).toISOString() },
+    execution: null, lastActivityLabel: null, lastActivityAt: new Date(NOW).toISOString(), unreadUserMessageCount: 0,
+    coordinationPendingCount: 0, messageCount: 0, updatedAt: new Date(NOW).toISOString(), ...patch };
+}
+beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(NOW); });
+afterEach(() => { vi.useRealTimers(); });
 
-describe("task board canonical projection", () => {
-  it("separates workflow state from a delayed Agent heartbeat", () => {
-    const online = task({ id: "online" });
-    const stale = task({
-      id: "stale",
-      agent: {
-        id: "agent-stale",
-        name: "Agent",
-        presence: "stale",
-        lastHeartbeatAt: "2026-09-01T09:59:00.000Z",
-      },
-    });
-
-    expect(taskHasLiveAgent(online)).toBe(true);
-    expect(taskHasCurrentAgentSession(online)).toBe(true);
-    expect(taskBoardLane(online)).toBe("current");
-    expect(taskBoardState(online)).toBe("running");
-
-    expect(taskHasLiveAgent(stale)).toBe(false);
-    expect(taskHasCurrentAgentSession(stale)).toBe(true);
-    expect(taskBoardLane(stale)).toBe("current");
-    expect(taskBoardState(stale)).toBe("running");
-    expect(taskBoardStateDetail(stale)).toContain("heartbeat is delayed");
+describe("Task business state and real execution", () => {
+  it("keeps a recently online old conversation available without inventing a running round", () => {
+    const value = task();
+    expect(taskHasCurrentAgentSession(value)).toBe(true);
+    expect(taskHasLiveAgent(value)).toBe(false);
+    expect(taskBoardLane(value)).toBe("unfinished");
+    expect(taskBoardState(value)).toBe("resumable");
+    expect(taskBoardStateDetail(value)).toContain("No current execution round");
+    expect(value.status).toBe("running");
   });
 
-  it("keeps unfinished work visible when its connection is unconfirmed", () => {
-    const offline = task({
-      id: "offline",
-      agent: {
-        id: "agent-offline",
-        name: "Agent",
-        presence: "offline",
-        lastHeartbeatAt: null,
-      },
-    });
-    const expired = task({
-      id: "expired",
-      agent: {
-        id: "agent-expired",
-        name: "Agent",
-        presence: "online",
-        lastHeartbeatAt: null,
-      },
-    });
-    const unassigned = task({
-      id: "unassigned",
-      agent: {
-        id: null,
-        name: null,
-        presence: "unknown",
-        lastHeartbeatAt: null,
-      },
-    });
-
-    for (const candidate of [offline, expired, unassigned]) {
-      expect(taskHasCurrentAgentSession(candidate)).toBe(false);
-      expect(taskBoardLane(candidate)).toBe("current");
-      expect(taskMatchesBoardLane(candidate, "attention")).toBe(false);
-      expect(taskMatchesBoardLane(candidate, "history")).toBe(false);
-      expect(taskBoardState(candidate)).toBe("running");
-      expect(taskBoardStateDetail(candidate)).toContain("unfinished");
-    }
-    expect(taskBoardStateDetail(offline)).toContain("connection is not confirmed");
-    expect(taskBoardStateDetail(expired)).toContain("heartbeat has not been confirmed");
-    expect(taskBoardStateDetail(unassigned)).toContain("No Agent is assigned");
+  it("shows confirmed work independently of delayed heartbeat presentation", () => {
+    const value = task({ execution: execution(), agent: { ...task().agent, presence: "stale" } });
+    expect(taskHasLiveAgent(value)).toBe(true);
+    expect(taskBoardLane(value)).toBe("current");
+    expect(taskBoardState(value)).toBe("running");
+    expect(value.agent.presence).toBe("stale");
   });
 
-  it("never treats an unfinished workflow as history because of its connection state", () => {
-    for (const status of ["queued", "planning", "running", "waiting-user", "blocked"] as const) {
-      for (const presence of ["online", "stale", "offline", "unknown"] as const) {
-        const value = task({ status, agent: { ...task().agent, presence } });
-        expect(taskBoardState(value)).toBe(status);
-        expect(taskMatchesBoardLane(value, "history")).toBe(false);
-        expect(taskBoardLane(value)).toBe(
-          status === "waiting-user" || status === "blocked" ? "attention" : "current",
-        );
-        expect(value.status).toBe(status);
-        expect(value.agent.presence).toBe(presence);
-      }
+  it("freezes stale execution at the work deadline even when the connection stays online", () => {
+    const value = task({ execution: execution() }), before = JSON.stringify(value);
+    expect(taskBoardLane(value, NOW + 239_999)).toBe("current");
+    expect(taskBoardLane(value, NOW + 240_000)).toBe("unfinished");
+    expect(taskBoardState(value, NOW + 240_000)).toBe("execution-unconfirmed");
+    expect(JSON.stringify(value)).toBe(before);
+  });
+
+  it.each(["online", "stale", "offline", "unknown"] as const)("does not turn %s presence into execution or complete business work", presence => {
+    for (const status of ["queued", "planning", "running"] as const) {
+      const value = task({ status, agent: { ...task().agent, presence } });
+      expect(taskBoardState(value)).toBe("resumable");
+      expect(taskBoardLane(value)).toBe("unfinished");
+      expect(value.status).toBe(status);
     }
   });
 
-  it("keeps blockers and terminal review states in Needs action regardless of connection", () => {
-    const liveBlocked = task({ id: "live-blocked", status: "blocked" });
-    const offlineBlocked = task({
-      id: "offline-blocked",
-      status: "blocked",
-      agent: {
-        id: "agent-offline",
-        name: "Agent",
-        presence: "offline",
-        lastHeartbeatAt: null,
-      },
-    });
-
-    expect(taskBoardLane(task({ status: "waiting-user" }))).toBe("attention");
-    expect(taskBoardLane(liveBlocked)).toBe("attention");
-    expect(taskBoardStateDetail(liveBlocked)).toContain("blocked");
-    expect(taskBoardLane(offlineBlocked)).toBe("attention");
-    expect(taskBoardStateDetail(offlineBlocked)).toContain("blocked");
-    expect(taskBoardLane(task({ status: "failed" }))).toBe("attention");
-    expect(taskBoardLane(task({ status: "succeeded" }))).toBe("history");
-    expect(taskBoardLane(task({ status: "cancelled" }))).toBe("history");
+  it("keeps a paused round distinct from an available conversation", () => {
+    const value = task({ execution: execution({ state: "paused", reason: "task-paused", elapsedMs: 40_000, runningSince: null, runningUntil: null }) });
+    expect(taskBoardState(value)).toBe("execution-paused");
+    expect(taskBoardLane(value)).toBe("unfinished");
+    expect(taskBoardStateDetail(value)).toContain("Elapsed work time is retained");
   });
 
-  it("surfaces unread terminal follow-ups without reclassifying live work", () => {
+  it("keeps actual user action, terminal follow-ups and automatic activity distinct", () => {
+    for (const status of ["waiting-user", "blocked", "failed"] as const) expect(taskBoardLane(task({ status }))).toBe("attention");
+    const pending = task({ status: "waiting-user", unreadUserMessageCount: 1 });
+    expect(taskBoardLane(pending)).toBe("unfinished");
     for (const status of ["succeeded", "cancelled"] as const) {
-      const followUp = task({
-        id: status,
-        status,
-        unreadUserMessageCount: 1,
-      });
-      expect(taskBoardLane(followUp)).toBe("attention");
+      const followUp = task({ status, unreadUserMessageCount: 1 });
+      expect(taskBoardLane(followUp)).toBe("history");
       expect(taskBoardState(followUp)).toBe("follow-up-pending");
-      expect(taskBoardStateLabel(followUp)).toBe("Follow-up pending");
-      expect(taskBoardStateDetail(followUp)).toContain(
-        "waiting for acknowledgement",
-      );
     }
-
-    const inactiveFollowUp = task({
-      status: "succeeded",
-      unreadUserMessageCount: 1,
-      agent: {
-        id: "agent-offline",
-        name: "Agent",
-        presence: "offline",
-        lastHeartbeatAt: null,
-      },
-    });
-    expect(taskBoardLane(inactiveFollowUp)).toBe("attention");
-    expect(taskBoardStateDetail(inactiveFollowUp)).toContain(
-      "waiting for acknowledgement",
-    );
-    expect(taskBoardLane(task({ unreadUserMessageCount: 1 }))).toBe("current");
+    expect(taskBoardState(task({ source: "inferred" }))).toBe("observed-activity");
+    expect(taskBoardLane(task({ source: "inferred" }))).toBe("activity");
   });
 
-  it("shows coordination audit counts without changing the canonical lane", () => {
-    const current = task({ coordinationPendingCount: 2 });
-    const history = task({ status: "succeeded", coordinationPendingCount: 1 });
-    const inactive = task({
-      coordinationPendingCount: 3,
-      agent: {
-        id: "agent-offline",
-        name: "Agent",
-        presence: "offline",
-        lastHeartbeatAt: null,
-      },
-    });
-
-    expect(taskCoordinationPendingLabel(current)).toBe(
-      "2 coordination pending",
-    );
-    expect(taskBoardLane(current)).toBe("current");
-    expect(taskBoardLane(history)).toBe("history");
-    expect(taskBoardLane(inactive)).toBe("current");
-    expect(taskCoordinationPendingLabel(task())).toBeNull();
+  it("counts only a proven round as current while retaining every old conversation", () => {
+    const values = [task({ id: "work", execution: execution() }), task({ id: "old-online" }), task({ id: "old-offline", agent: { ...task().agent, presence: "offline" } }),
+      task({ id: "blocked", status: "blocked" }), task({ id: "done", status: "succeeded" }), task({ id: "automatic", source: "inferred" })];
+    expect(taskBoardCounts(values)).toEqual({ current: 1, unfinished: 2, attention: 1, history: 1, activity: 1, all: 6 });
   });
 
-  it("isolates inferred activity from formal task queues", () => {
-    const runningActivity = task({ source: "inferred", status: "running" });
-    const endedActivity = task({ source: "inferred", status: "succeeded" });
-
-    expect(taskHasCurrentAgentSession(runningActivity)).toBe(false);
-    expect(taskBoardLane(runningActivity)).toBe("activity");
-    expect(taskBoardState(runningActivity)).toBe("observed-activity");
-    expect(taskBoardLane(endedActivity)).toBe("activity");
-    expect(taskBoardState(endedActivity)).toBe("activity-ended");
-  });
-
-  it("uses stable identifiers and update-time fallback for deterministic order", () => {
-    const tied = [
-      task({ id: "task-b", title: "Same" }),
-      task({ id: "task-a", title: "Same" }),
-    ];
-    expect(
-      [...tied].sort(compareTaskBoardTasks).map((value) => value.id),
-    ).toEqual(["task-a", "task-b"]);
-
-    const invalidActivity = [
-      task({
-        id: "older",
-        lastActivityAt: "not-a-date",
-        updatedAt: "2026-09-01T09:00:00.000Z",
-      }),
-      task({
-        id: "newer",
-        lastActivityAt: "not-a-date",
-        updatedAt: "2026-09-01T11:00:00.000Z",
-      }),
-    ];
-    expect(
-      [...invalidActivity].sort(compareTaskBoardTasks).map((value) => value.id),
-    ).toEqual(["newer", "older"]);
-  });
-
-  it("counts offline work in its workflow queue without inventing operator action", () => {
-    const values = [
-      task({ id: "history", status: "succeeded", title: "History" }),
-      task({ id: "activity", source: "inferred", title: "Activity" }),
-      task({ id: "current", title: "Current" }),
-      task({ id: "blocked", status: "blocked", title: "Blocked" }),
-      task({
-        id: "follow-up",
-        status: "succeeded",
-        unreadUserMessageCount: 1,
-        title: "Follow-up",
-      }),
-      task({
-        id: "offline",
-        title: "Offline",
-        agent: {
-          id: "agent-2",
-          name: "Agent",
-          presence: "offline",
-          lastHeartbeatAt: null,
-        },
-      }),
-    ];
-
-    expect(taskBoardCounts(values)).toEqual({
-      current: 2,
-      attention: 2,
-      history: 1,
-      activity: 1,
-      all: 6,
-    });
-    expect(
-      [...values].sort(compareTaskBoardTasks).map((value) => value.id),
-    ).toEqual([
-      "current",
-      "offline",
-      "follow-up",
-      "blocked",
-      "history",
-      "activity",
-    ]);
+  it("keeps coordination counters and recency sorting separate from execution state", () => {
+    const old = task({ id: "old", coordinationPendingCount: 2, lastActivityAt: "2026-11-29T08:00:00.000Z" });
+    const recent = task({ id: "recent" }), polled = { ...old, updatedAt: "2026-12-01T08:00:00.000Z" };
+    expect(taskCoordinationPendingLabel(old)).toBe("2 coordination pending");
+    expect(taskBusinessUpdatedAt(polled)).toBe(old.lastActivityAt);
+    expect([polled, recent].sort(compareTaskBoardTasks).map(value => value.id)).toEqual(["recent", "old"]);
+    expect(taskBoardLane(old)).toBe("unfinished");
+    expect([task({ id: "b", lastActivityAt: null }), task({ id: "a", lastActivityAt: "invalid" })].sort(compareTaskBoardTasks).map(value => value.id)).toEqual(["a", "b"]);
   });
 });

@@ -68,6 +68,7 @@ export interface TaskSessionLeaseCloseInput {
 }
 
 export interface TaskSessionLeaseStoreOptions {
+  readonly isParticipantAuthorized?: (input: TaskSessionLeaseTouchInput) => boolean;
   readonly onChanged?: () => void;
 }
 
@@ -214,6 +215,7 @@ export class TaskSessionLeaseStore {
   readonly #database: DatabaseSync;
   readonly #statements: TaskStatementCache;
   readonly #onChanged: () => void;
+  readonly #isParticipantAuthorized: (input: TaskSessionLeaseTouchInput) => boolean;
 
   constructor(
     database: DatabaseSync,
@@ -222,6 +224,7 @@ export class TaskSessionLeaseStore {
     this.#database = database;
     this.#statements = new TaskStatementCache(this.#database);
     this.#onChanged = options.onChanged ?? (() => undefined);
+    this.#isParticipantAuthorized = options.isParticipantAuthorized ?? (() => false);
     this.#migrate();
   }
 
@@ -331,7 +334,8 @@ ${expectedSql};`);
         `
         SELECT id, agent_id, principal_id, last_heartbeat_at
         FROM tasks
-        WHERE agent_id IS NOT NULL
+        WHERE archived_at IS NULL
+          AND agent_id IS NOT NULL
           AND principal_id IS NOT NULL
           AND last_heartbeat_at IS NOT NULL
           AND NOT EXISTS (
@@ -399,7 +403,11 @@ ${expectedSql};`);
       .get(taskId, sessionId, `${sessionId}-*`) as LeaseRow | undefined;
   }
 
-  touchTask(input: TaskSessionLeaseTouchInput): boolean {
+  touchTask(input: TaskSessionLeaseTouchInput): boolean { return this.#touchTask(input, false); }
+
+  touchParticipant(input: TaskSessionLeaseTouchInput): boolean { return this.#touchTask(input, true); }
+
+  #touchTask(input: TaskSessionLeaseTouchInput, participant: boolean): boolean {
     const taskId = identifier(input.taskId, "Task ID", 128);
     const sessionId = identifier(
       input.sessionId,
@@ -425,8 +433,9 @@ ${expectedSql};`);
     if (owner === undefined) {
       throw new RuntimeError("TASK_NOT_FOUND", `Unknown task: ${taskId}`, 404);
     }
-    if (owner.agent_id !== agentId || owner.principal_id !== principalId) {
-      denied("Task session lease does not match the current Task owner.");
+    if (participant ? input.legacy === true || !this.#isParticipantAuthorized({ ...input, taskId, sessionId, agentId, principalId, observedAt })
+      : owner.agent_id !== agentId || owner.principal_id !== principalId) {
+      denied("Task session lease does not match its current authorized Agent.");
     }
     const legacy = input.legacy === true;
     if (legacy && sessionId !== leaseSessionId(taskId, agentId, principalId)) {
@@ -507,7 +516,9 @@ ${expectedSql};`);
     return true;
   }
 
-  renewTask(input: TaskSessionLeaseTouchInput): boolean {
+  renewTask(input: TaskSessionLeaseTouchInput): boolean { return this.#renewTask(input, true); }
+
+  #renewTask(input: TaskSessionLeaseTouchInput, notify: boolean): boolean {
     const taskId = identifier(input.taskId, "Task ID", 128);
     const sessionId = identifier(
       input.sessionId,
@@ -525,6 +536,8 @@ ${expectedSql};`);
       MAX_PRINCIPAL_ID_LENGTH,
     );
     const observedAt = timestamp(input.observedAt);
+    const owner = this.#statements.prepare("SELECT 1 FROM tasks WHERE id = ? AND agent_id = ? AND principal_id = ?").get(taskId, agentId, principalId);
+    if (owner === undefined && !this.#isParticipantAuthorized({ ...input, taskId, sessionId, agentId, principalId, observedAt })) return false;
     const result = this.#statements
       .prepare(
         `
@@ -537,12 +550,6 @@ ${expectedSql};`);
           AND closed_at_unix_ms IS NULL
           AND expires_at_unix_ms > ?
           AND last_seen_at_unix_ms < ?
-          AND EXISTS (
-            SELECT 1 FROM tasks t
-            WHERE t.id = ${TASK_SESSION_LEASE_TABLE}.task_id
-              AND t.agent_id = ${TASK_SESSION_LEASE_TABLE}.agent_id
-              AND t.principal_id = ${TASK_SESSION_LEASE_TABLE}.principal_id
-          )
       `,
       )
       .run(
@@ -555,7 +562,7 @@ ${expectedSql};`);
         observedAt,
         observedAt,
       );
-    if (result.changes > 0) this.#onChanged();
+    if (result.changes > 0 && notify) this.#onChanged();
     return result.changes > 0;
   }
 
@@ -642,70 +649,18 @@ ${expectedSql};`);
     );
   }
 
-  touchSession(
-    principalIdValue: string,
-    sessionIdValue: string,
-    observedAtValue?: string | number,
-  ): readonly string[] {
-    const principalId = identifier(
-      principalIdValue,
-      "Task principal ID",
-      MAX_PRINCIPAL_ID_LENGTH,
-    );
-    const sessionId = identifier(
-      sessionIdValue,
-      "Task session ID",
-      MAX_SESSION_ID_LENGTH,
-    );
+  touchSession(principalIdValue: string, sessionIdValue: string, observedAtValue?: string | number): readonly string[] {
+    const principalId = identifier(principalIdValue, "Task principal ID", MAX_PRINCIPAL_ID_LENGTH);
+    const sessionId = identifier(sessionIdValue, "Task session ID", MAX_SESSION_ID_LENGTH);
     const observedAt = timestamp(observedAtValue);
-    const taskRows = this.#statements
-      .prepare(
-        `
-        SELECT l.task_id
-        FROM ${TASK_SESSION_LEASE_TABLE} l
-        JOIN tasks t ON t.id = l.task_id
-        WHERE l.principal_id = ?
-          AND l.session_id = ?
-          AND l.closed_at_unix_ms IS NULL
-          AND l.expires_at_unix_ms > ?
-          AND t.agent_id = l.agent_id
-          AND t.principal_id = l.principal_id
-          AND l.last_seen_at_unix_ms < ?
-        ORDER BY l.task_id ASC
-      `,
-      )
-      .all(principalId, sessionId, observedAt, observedAt) as unknown as Array<{
-      readonly task_id: string;
-    }>;
-    if (taskRows.length === 0) return [];
-    this.#statements
-      .prepare(
-        `
-        UPDATE ${TASK_SESSION_LEASE_TABLE}
-        SET last_seen_at_unix_ms = ?, expires_at_unix_ms = ?
-        WHERE principal_id = ?
-          AND session_id = ?
-          AND closed_at_unix_ms IS NULL
-          AND expires_at_unix_ms > ?
-          AND last_seen_at_unix_ms < ?
-          AND EXISTS (
-            SELECT 1 FROM tasks t
-            WHERE t.id = ${TASK_SESSION_LEASE_TABLE}.task_id
-              AND t.agent_id = ${TASK_SESSION_LEASE_TABLE}.agent_id
-              AND t.principal_id = ${TASK_SESSION_LEASE_TABLE}.principal_id
-          )
-      `,
-      )
-      .run(
-        observedAt,
-        leaseExpiry(observedAt),
-        principalId,
-        sessionId,
-        observedAt,
-        observedAt,
-      );
-    this.#onChanged();
-    return taskRows.map((row) => row.task_id);
+    const rows = this.#statements.prepare(`
+      SELECT task_id, agent_id FROM ${TASK_SESSION_LEASE_TABLE}
+      WHERE principal_id = ? AND session_id = ? AND closed_at_unix_ms IS NULL
+        AND expires_at_unix_ms > ? AND last_seen_at_unix_ms < ? ORDER BY task_id
+    `).all(principalId, sessionId, observedAt, observedAt) as unknown as Array<{ task_id: string; agent_id: string }>;
+    const touched = rows.filter(row => this.#renewTask({ taskId: row.task_id, agentId: row.agent_id, principalId, sessionId, observedAt }, false));
+    if (touched.length > 0) this.#onChanged();
+    return touched.map(row => row.task_id);
   }
 
   closeSession(input: TaskSessionLeaseCloseInput): readonly string[] {
@@ -752,7 +707,7 @@ ${expectedSql};`);
     return rows.map((row) => row.task_id);
   }
 
-  closeTaskOwner(
+  closeTaskAgent(
     taskIdValue: string,
     agentIdValue: string,
     principalIdValue: string,

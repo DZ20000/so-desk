@@ -11,6 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { RUN_SCHEMA_VERSION, SqliteRunStore } from "@sovereign/runtime-core";
 import {
   startGatewayRuntime,
   type ToolExecutionActivityEvent,
@@ -31,6 +32,31 @@ const fakeSerenaServerPath = resolve(
 );
 
 describe("embedded Gateway runtime", () => {
+  it("preserves the live owner's shared ledger for candidate startup and keeps default crash recovery", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scr-shared-run-ledger-"));
+    const runPath = join(root, "runs.sqlite"), owner = new SqliteRunStore(runPath);
+    const now = new Date().toISOString();
+    const original = { schemaVersion: RUN_SCHEMA_VERSION, id: "live-owner-run", kind: "terminal" as const,
+      label: "Existing owner job", workspaceId: "default", state: "running" as const, createdAt: now, startedAt: now,
+      completedAt: null, exitCode: null, signal: null, durationMs: null, stdout: "Owner output", stderr: "",
+      outputTruncated: false, cancelRequested: false, metadata: {} };
+    owner.create(original);
+    const options = { bearerToken: "A".repeat(43), workspaceRoot: root, port: 0, runPath, auditPath: join(root, "audit.sqlite") };
+    let runtime: Awaited<ReturnType<typeof startGatewayRuntime>> | undefined;
+    try {
+      runtime = await startGatewayRuntime({ ...options, recoverStaleRunsOnStartup: false });
+      expect(owner.get(original.id)).toEqual(original);
+      await expect(runtime.invokeTool("system.info", {})).resolves.toBeDefined();
+      await runtime.stop();
+      expect(owner.get(original.id)).toEqual(original);
+      runtime = await startGatewayRuntime(options);
+      expect(owner.get(original.id)).toMatchObject({ state: "interrupted", stdout: original.stdout });
+    } finally {
+      await runtime?.stop(); owner.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("binds to loopback on an ephemeral port and exposes the authenticated manifest", async () => {
     const workspaceRoot = await mkdtemp(join(tmpdir(), "scr-desktop-runtime-"));
     const token = randomBytes(32).toString("base64url");

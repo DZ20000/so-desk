@@ -4,8 +4,13 @@ const PROTOCOL_TEXT_ENCODER = new TextEncoder();
 
 export const CONTROL_REQUEST_METHODS = [
   "state.get",
+  "model.list",
+  "model.text",
   "runtime.start",
   "runtime.stop",
+  // Native verified-slot caller only; renderer control routes must deny this method.
+  "tool-definitions.update",
+  "maintenance.worker",
   "workspace.choose",
   "project.workspaces.read",
   "project.workspace.choose",
@@ -30,10 +35,23 @@ export const CONTROL_REQUEST_METHODS = [
   "runs.list",
   "runs.get",
   "runs.cancel",
+  "elevation.cancel",
   "tasks.snapshot",
+  "tasks.organize",
   "tasks.get",
   "tasks.coordination.operator-inbox",
+  "tasks.continuation.read",
+  "tasks.continuation.targets",
+  "tasks.continuation.bind",
+  "tasks.continuation.unbind",
+  "tasks.continuation.retry",
   "tasks.message.user",
+  "tasks.attachments.capabilities",
+  "tasks.attachments.choose",
+  "tasks.attachments.paste",
+  "tasks.attachments.inspect",
+  "tasks.attachments.preview-image",
+  "tasks.message.user.with-attachments",
   "tool.invoke",
   "audit.list",
   "approvals.list",
@@ -52,6 +70,8 @@ export const CONTROL_REQUEST_METHODS = [
 export type ControlRequestMethod = (typeof CONTROL_REQUEST_METHODS)[number];
 
 export const SHELL_REQUEST_METHODS = [
+  "tasks.attachments.choose",
+  "tasks.attachments.paste",
   "workspace.choose",
   "tunnel.executable.choose",
   "secret.protect",

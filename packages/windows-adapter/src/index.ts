@@ -1,3 +1,5 @@
+import { listSkillHubCatalog, readSkillHubEntry, type SkillHubSourceOptions } from "./skill-hub.js";
+export type { SkillHubSourceOptions, SkillHubSkillsResult, SkillHubSummary } from "./skill-hub.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
@@ -148,11 +150,18 @@ export interface WorkspaceSkillSummary {
   readonly preview: { readonly type: "text"; readonly text: string; readonly truncated: boolean };
 }
 
+export interface WorkspaceSkillSource {
+  readonly workspaceId: string;
+  readonly kind: "skillshare-hub";
+  readonly client: string;
+}
+
 export interface WorkspaceSkillsResult {
   readonly schemaVersion: "scr.workspace-skills/v1";
   readonly workspaceId: string;
   readonly roots: readonly string[];
   readonly skills: WorkspaceSkillSummary[];
+  readonly configuredSources?: readonly WorkspaceSkillSource[];
   complete: boolean;
   readonly diagnostics: DiscoveryDiagnostic[];
 }
@@ -224,6 +233,8 @@ export interface WindowsAdapterOptions {
   readonly policy: PolicyEngine;
   readonly audit: AuditStore;
   readonly runStore?: RunStore;
+  /** Trusted host startup policy; shared-ledger candidates must preserve the live owner's rows. */
+  readonly recoverStaleRunsOnStartup?: boolean;
   readonly nativeAgentPath?: string;
   readonly notificationManager?: NativeNotificationManager;
   readonly fileOperations?: NativeFileOperations;
@@ -594,6 +605,7 @@ export class WindowsAdapter {
       async (run) => {
         await this.#runCompletionNotifier.handle(run);
       },
+      options.recoverStaleRunsOnStartup ?? true,
     );
     this.#terminals = new ConPtySessionManager(
       options.nativeAgentPath,
@@ -951,6 +963,33 @@ export class WindowsAdapter {
     return result;
   }
 
+  async listSkillHub(
+    principal: Principal, workspaceId: string, source: SkillHubSourceOptions,
+    root: string | undefined, maxSkills = 50, maxBytes = 65_536,
+    configuredSources: readonly WorkspaceSkillSource[] = [],
+  ) {
+    this.#require(principal, workspaceId, ["workspace.read", "files.read"]);
+    discoveryInteger(maxSkills, 1, 200, "maxSkills");
+    discoveryInteger(maxBytes, 8_192, 262_144, "maxBytes");
+    return listSkillHubCatalog({
+      workspaceId, workspaceRoot: await this.#guard(workspaceId).realRoot(),
+      read: (path, limit) => this.readTextFile(principal, workspaceId, path, limit),
+    }, source, root, maxSkills, maxBytes, configuredSources);
+  }
+
+  async readSkillHub(
+    principal: Principal, workspaceId: string, source: SkillHubSourceOptions,
+    relativePath: string, maxBytes = 262_144, expectedSha256?: string,
+  ) {
+    this.#require(principal, workspaceId, ["workspace.read", "files.read"]);
+    discoveryInteger(maxBytes, 1, 262_144, "maxBytes");
+    if (expectedSha256 !== undefined) assertSha256(expectedSha256);
+    return readSkillHubEntry({
+      workspaceId, workspaceRoot: await this.#guard(workspaceId).realRoot(),
+      read: (path, limit) => this.readTextFile(principal, workspaceId, path, limit),
+    }, source, relativePath, maxBytes, expectedSha256);
+  }
+
   async listWorkspaceSkills(
     principal: Principal,
     workspaceId: string,
@@ -959,6 +998,7 @@ export class WindowsAdapter {
     maxSkills = 50,
     maxDepth = 3,
     maxBytes = 65_536,
+    configuredSources: readonly WorkspaceSkillSource[] = [],
   ): Promise<WorkspaceSkillsResult> {
     this.#require(principal, workspaceId, ["workspace.read", "files.read"]);
     discoveryInteger(maxSkills, 1, 200, "maxSkills");
@@ -973,6 +1013,7 @@ export class WindowsAdapter {
     const result: WorkspaceSkillsResult = {
       schemaVersion: "scr.workspace-skills/v1", workspaceId,
       roots: roots.map(discoveryPath), skills: [], complete: true, diagnostics: [],
+      ...(configuredSources.length === 0 ? {} : { configuredSources }),
     };
     if (!discoveryFits(result, maxBytes)) {
       throw new RuntimeError("FILE_TOO_LARGE", "Skill root metadata exceeds maxBytes.", 413);
@@ -2989,6 +3030,14 @@ export class WindowsAdapter {
       throw new RuntimeError("RUN_NOT_FOUND", "The requested run was not found.", 404);
     }
     return this.#runs.cancel(runId) ?? existing;
+  }
+
+  assertCutoverReady(): void {
+    if (this.#runs.hasPendingWork()
+        || this.#terminals.list().some(session => session.state === "starting" || session.state === "running")
+        || this.#browser.list().some(session => session.state === "starting" || session.state === "ready")) {
+      throw new RuntimeError("POLICY_DENIED", "The current Runtime still owns background runs, terminal or browser sessions. Keep this owner running; a full replacement is not safe yet.", 409);
+    }
   }
 
   ownedProcesses(): readonly OwnedRuntimeProcess[] {

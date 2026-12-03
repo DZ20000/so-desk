@@ -6,7 +6,7 @@ import { TextDecoder } from "node:util";
 
 import { z } from "zod";
 
-import type { AuditStore } from "@sovereign/runtime-core";
+import { buildToolManifest, type AuditStore } from "@sovereign/runtime-core";
 import type {
   RuntimeToolDefinition,
   RuntimeToolPack,
@@ -69,6 +69,9 @@ export interface ToolPackManagerOptions {
   readonly watch?: boolean;
   readonly onChanged?: (status: ToolPackStatus) => void;
 }
+
+type ToolDefinitionPreparation = (definitions: readonly RuntimeToolDefinition[]) =>
+  Promise<readonly RuntimeToolDefinition[]> | readonly RuntimeToolDefinition[];
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -139,8 +142,8 @@ function validateDefinitionNames(
 
 export class ToolPackManager {
   readonly #configPath: string;
-  readonly #baseDefinitions: readonly RuntimeToolDefinition[];
-  readonly #packs: ReadonlyMap<string, RuntimeToolPack>;
+  #baseDefinitions: readonly RuntimeToolDefinition[];
+  #packs: ReadonlyMap<string, RuntimeToolPack>;
   readonly #catalogs: readonly ToolCatalog[];
   readonly #audit: AuditStore;
   readonly #principalId: string;
@@ -295,6 +298,68 @@ export class ToolPackManager {
       () => undefined,
     );
     return result.then(() => status);
+  }
+
+  /** Host-only implementation update. Existing sessions and in-flight calls keep
+   * their catalog/adapter; subsequent calls use the newly published handlers. */
+  updateDefinitions(
+    prepare: ToolDefinitionPreparation,
+  ): Promise<ToolPackStatus> {
+    return ToolPackManager.updateDefinitionsAcross([{ manager: this, prepare }]).then((statuses) => statuses[0]!);
+  }
+
+  /** Reserve the existing mutation queues together. No live catalog changes
+   * until every workspace has prepared successfully; publication has no await. */
+  static async updateDefinitionsAcross(
+    updates: readonly { manager: ToolPackManager; prepare: ToolDefinitionPreparation }[],
+  ): Promise<readonly ToolPackStatus[]> {
+    let release!: () => void;
+    const published = new Promise<void>((resolve) => { release = resolve; });
+    const ready = updates.map(({ manager, prepare }) => {
+      let prepared!: (publish: () => void) => void, failed!: (error: unknown) => void;
+      const preparation = new Promise<() => void>((resolve, reject) => { prepared = resolve; failed = reject; });
+      const operation = async (): Promise<void> => {
+        try { prepared(await manager.#prepareDefinitions(prepare)); }
+        catch (error) { failed(error); return; }
+        await published;
+      };
+      manager.#reloadQueue = manager.#reloadQueue.then(operation, operation);
+      return preparation;
+    });
+    try {
+      const publications = await Promise.all(ready);
+      for (const publish of publications) publish();
+      for (const { manager } of updates) manager.#publishStatus();
+      return updates.map(({ manager }) => manager.status());
+    } finally { release(); }
+  }
+
+  async #prepareDefinitions(prepare: ToolDefinitionPreparation): Promise<() => void> {
+    if (this.#closed) throw new Error("Tool-pack manager is closed.");
+    const previous = [...this.#baseDefinitions, ...[...this.#packs.values()].flatMap((pack) => pack.definitions)];
+    const replacements = await prepare(previous);
+    validateDefinitionNames(replacements);
+    const byName = new Map(replacements.map((definition) => [definition.spec.name, definition]));
+    const known = new Set(previous.map((definition) => definition.spec.name));
+    for (const name of byName.keys()) {
+      if (!known.has(name)) throw new Error(`Cannot replace unknown tool definition: ${name}`);
+    }
+    const replace = (definitions: readonly RuntimeToolDefinition[]) =>
+      definitions.map((definition) => byName.get(definition.spec.name) ?? definition);
+    const base = replace(this.#baseDefinitions);
+    const packs = new Map([...this.#packs].map(([id, pack]) => [id, { ...pack, definitions: replace(pack.definitions) }]));
+    const definitions = [...base, ...this.#enabled.flatMap((id) => packs.get(id)!.definitions)];
+    // Prepare the manifest before touching either live catalog. Rejected
+    // factories/definitions leave both dispatch and future config reloads intact.
+    buildToolManifest(this.#catalogs[0]!.manifest.runtimeVersion, definitions.map((definition) => definition.spec));
+    return () => {
+      for (const catalog of this.#catalogs) catalog.replaceDefinitions(definitions);
+      this.#baseDefinitions = base;
+      this.#packs = packs;
+      this.#generation += 1;
+      this.#lastReloadAt = new Date().toISOString();
+      this.#lastError = null;
+    };
   }
 
   async close(): Promise<void> {

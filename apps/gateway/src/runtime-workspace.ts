@@ -51,9 +51,19 @@ export interface GatewayRuntimeExtensionContext {
 export type GatewayRuntimeToolPackFactory = (
   context: GatewayRuntimeExtensionContext,
 ) => RuntimeToolPack;
+/** Invoked only by a trusted host after it verifies candidate code. This is
+ * deliberately absent from MCP and never constructs a second resource owner. */
+export type GatewayRuntimeToolUpdate = (context: GatewayRuntimeExtensionContext & {
+  readonly adapter: WindowsAdapter;
+  readonly capabilityDirectory: CapabilityDirectory;
+  readonly definitions: readonly RuntimeToolDefinition[];
+}) => Promise<readonly RuntimeToolDefinition[]> | readonly RuntimeToolDefinition[];
 export interface GatewayWorkspaceOptions {
+  /** Trusted host closure over the existing Task registry; never a model-supplied credential. */
+  readonly taskParticipantBinding?: import("@sovereign/control-plane-contract").TaskParticipantBindingHost;
   /** Relative discovery roots per registered workspace. This never registers or grants access to a directory. */
   readonly skillRootsByWorkspaceId?: Readonly<Record<string, readonly string[]>>;
+  readonly skillHubsByWorkspaceId?: Readonly<Record<string, import("@sovereign/windows-adapter").SkillHubSourceOptions>>;
   readonly authorizeExternalTool?: (
     request: ExternalToolAuthorizationRequest,
   ) => Promise<boolean> | boolean;
@@ -93,6 +103,7 @@ export interface GatewayWorkspaceRuntime {
   readonly catalog: ToolCatalog;
   readonly internalCatalog: ToolCatalog;
   readonly toolPackManager: ToolPackManager;
+  readonly prepareToolDefinitions: (prepare: GatewayRuntimeToolUpdate, definitions: readonly RuntimeToolDefinition[]) => ReturnType<GatewayRuntimeToolUpdate>;
   readonly stop: () => Promise<void>;
 }
 
@@ -164,7 +175,9 @@ function bindDefinitionsToWorkspace(
       ...definition,
       spec: {
         ...definition.spec,
-        description: `${definition.spec.description} The workspace authorized for this connection is bound automatically.`,
+        description: definition.spec.description.endsWith(" The workspace authorized for this connection is bound automatically.")
+          ? definition.spec.description
+          : `${definition.spec.description} The workspace authorized for this connection is bound automatically.`,
         inputSchema: {
           ...inputSchema,
           properties: publicProperties,
@@ -176,24 +189,23 @@ function bindDefinitionsToWorkspace(
         workspaceId: z.string().min(1).max(128).optional().default(workspaceId),
       },
       parse(input): Record<string, unknown> {
-        // A client may name any workspace the operator authorized for this
-        // connection; anything else silently becomes the bound one rather than
-        // failing, so an unknown id can never widen reach.
+        // Explicit selection must never silently execute against another directory.
+        // Omitting the selection retains the connection's authorized default.
         const requested =
           input !== null && typeof input === "object" && !Array.isArray(input)
             ? (input as Record<string, unknown>).workspaceId
             : undefined;
-        const selected =
-          typeof requested === "string" && reachable.has(requested)
-            ? requested
-            : workspaceId;
+        if (requested !== undefined && (typeof requested !== "string" || !reachable.has(requested))) {
+          throw new RuntimeError("WORKSPACE_NOT_FOUND", "The requested workspace is not authorized for this connection.", 404);
+        }
+        const selected = requested ?? workspaceId;
         const normalized =
           input !== null && typeof input === "object" && !Array.isArray(input)
             ? { ...(input as Record<string, unknown>), workspaceId: selected }
             : input;
         return definition.parse(normalized);
       },
-      workspaceId: () => workspaceId,
+      workspaceId: (input) => typeof input.workspaceId === "string" ? input.workspaceId : workspaceId,
     };
   });
 }
@@ -418,6 +430,9 @@ export async function createWorkspaceRuntime(input: {
         ...(options.skillRootsByWorkspaceId === undefined ? {} : {
           skillRootsByWorkspaceId: options.skillRootsByWorkspaceId,
         }),
+        ...(options.skillHubsByWorkspaceId === undefined ? {} : { skillHubsByWorkspaceId: Object.fromEntries(
+          Object.entries(options.skillHubsByWorkspaceId).filter(([id]) => reachableWorkspaceIds.includes(id)),
+        ) }),
       }),
       ...createCapabilityDirectoryTools(capabilityDirectory),
       ...(options.additionalToolDefinitions ?? []),
@@ -606,6 +621,8 @@ export async function createWorkspaceRuntime(input: {
     catalog,
     internalCatalog,
     toolPackManager,
+    prepareToolDefinitions: async (prepare, definitions) =>
+      bindDefinitionsToWorkspace(await prepare({ audit, adapter, capabilityDirectory, workspaceId, workspaceRoot, definitions }), workspaceId, reachableWorkspaceIds),
     async stop() {
       await toolPackManager.close();
       await semanticCode.stop();

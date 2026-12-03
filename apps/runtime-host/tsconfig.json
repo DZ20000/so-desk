@@ -10,8 +10,20 @@
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
   "references": [
-    { "path": "../../packages/control-plane" },
-    { "path": "../../packages/control-plane-contract" }
+    {
+      "path": "../../packages/control-plane"
+    },
+    {
+      "path": "../../packages/control-plane-contract"
+    },
+    {
+      "path": "../../packages/update-core"
+    },
+    {
+      "path": "../gateway"
+    }
   ],
-  "include": ["src/**/*.ts"]
+  "include": [
+    "src/**/*.ts"
+  ]
 }

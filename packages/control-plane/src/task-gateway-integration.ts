@@ -1,53 +1,18 @@
-import { win32 } from "node:path";
+import { createTaskParticipantTools } from "./task-participant-tools.js";
+import { createTaskAttachmentTools } from "./task-attachment-tools.js";
 
 import type {
   GatewayRuntimeOptions,
-  GatewayToolInputNormalizationRequest,
   ToolExecutionActivityEvent,
 } from "@sovereign/gateway/runtime";
 
 import { createTaskCoordinationTools } from "./task-coordination-tools.js";
 import type { TaskRegistry } from "./task-registry.js";
 import { createTaskTools } from "./task-tools.js";
+import { createTaskContextSummaryTools } from "./task-context-summary-tools.js";
 
-const TASK_ACTIVITY_IGNORED_TOOLS = new Set([
-  "tasks.list",
-  "tasks.inbox",
-  "tasks.get",
-  "tasks.create",
-  "tasks.claim",
-  "tasks.unassign",
-  "tasks.update",
-  "tasks.heartbeat",
-  "tasks.messages.list",
-  "tasks.message.send",
-  "tasks.coordination.directory",
-  "tasks.coordination.pending",
-  "tasks.coordination.send",
-  "tasks.coordination.broadcast",
-  "tasks.coordination.inbox",
-  "tasks.coordination.outbox",
-  "tasks.coordination.thread",
-  "tasks.coordination.acknowledge",
-  "tasks.coordination.acknowledgeThrough",
-  "tasks.coordination.reply",
-  "tasks.coordination.cancel",
-  "system.info",
-  "system.capabilities",
-  "system.manifest",
-  "system.audit_receipts",
-  "runs.list",
-  "runs.get",
-  "runs.wait",
-  "workspace.list",
-  "terminal.session.list",
-  "terminal.session.read",
-  "browser.capabilities",
-  "browser.session.list",
-  "computer.capabilities",
-  "python.capabilities",
-  "workflow.templates",
-]);
+import { isTaskActivityIgnoredTool } from "./task-activity-policy.js";
+export { isTaskActivityIgnoredTool } from "./task-activity-policy.js";
 
 function bestEffort(operation: () => void): void {
   try {
@@ -57,9 +22,6 @@ function bestEffort(operation: () => void): void {
   }
 }
 
-export function isTaskActivityIgnoredTool(toolName: string): boolean {
-  return TASK_ACTIVITY_IGNORED_TOOLS.has(toolName);
-}
 
 export function touchTaskSessionForToolActivity(
   registry: TaskRegistry,
@@ -74,48 +36,30 @@ export function touchTaskSessionForToolActivity(
         ? event.startedAt
         : (event.completedAt ?? event.startedAt),
     );
+    if (!isTaskActivityIgnoredTool(event.toolName)) registry.contextSummaries.observe(event);
   });
-}
-
-export function normalizeTaskBoundToolInput(
-  registry: TaskRegistry,
-  workspaceRoot: string | null,
-  request: GatewayToolInputNormalizationRequest,
-): Readonly<Record<string, unknown>> {
-  if (
-    request.toolName !== "terminal.exec" ||
-    request.sessionId === null ||
-    workspaceRoot === null ||
-    typeof request.input.cwd !== "string" ||
-    request.input.cwd.trim() !== "."
-  ) {
-    return request.input;
-  }
-  if (!win32.isAbsolute(workspaceRoot)) return request.input;
-  const projectRoot = registry.currentTaskProjectRoot(
-    request.principal.id,
-    request.sessionId,
-  );
-  if (projectRoot === null || !win32.isAbsolute(projectRoot))
-    return request.input;
-  const cwd = win32.relative(workspaceRoot, projectRoot);
-  if (
-    cwd === ".." ||
-    cwd.startsWith(`..${win32.sep}`) ||
-    win32.isAbsolute(cwd)
-  ) {
-    return request.input;
-  }
-  return { ...request.input, cwd };
 }
 
 export function createTaskGatewaySessionCallbacks(
   registry: TaskRegistry,
 ): Pick<
   GatewayRuntimeOptions,
-  "onExternalSessionActivity" | "onExternalSessionClosed"
+  "onExternalSessionActivity" | "onExternalSessionClosed" | "onTaskCoordinationInbox" | "onTaskOperatorInbox" | "taskParticipantBinding"
 > {
+  const participants = registry.participantStore();
   return {
+    taskParticipantBinding: {
+      prepare: participants.prepareBindingIntent.bind(participants),
+      inspect: participants.inspectBindingIntent.bind(participants),
+    },
+    onTaskOperatorInbox: (request) => registry.inboxForSession(
+      request.principalId, request.sessionId, request.workspaceRoot, request.messageLimit, request.fits,
+    ),
+    onTaskCoordinationInbox: (request) => registry.coordinationStore().piggybackForSession({
+      principalId: request.principalId,
+      sessionId: request.sessionId,
+      workspaceRoot: request.workspaceRoot,
+    }, { limit: request.limit, maxBytes: request.maxBytes, ...(request.fits === undefined ? {} : { fits: request.fits }) }),
     onExternalSessionActivity: (event) => {
       bestEffort(() => {
         registry.touchSessionActivity(
@@ -144,7 +88,10 @@ export function createTaskGatewayToolDefinitions(
   workspaceId: string,
 ) {
   return [
+    ...createTaskContextSummaryTools(registry, workspaceId),
     ...createTaskTools(registry, projectRoot, workspaceId),
+    ...createTaskAttachmentTools(registry, workspaceId),
+    ...createTaskParticipantTools(registry, workspaceId),
     ...createTaskCoordinationTools(
       registry.coordinationStore(),
       projectRoot,

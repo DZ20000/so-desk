@@ -1,6 +1,6 @@
 {
   "name": "@sovereign/gateway",
-  "version": "0.1.7",
+  "version": "0.1.10",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -13,6 +13,18 @@
     "./runtime": {
       "types": "./dist/runtime.d.ts",
       "import": "./dist/runtime.js"
+    },
+    "./maintenance": {
+      "types": "./dist/maintenance-runtime.d.ts",
+      "import": "./dist/maintenance-runtime.js"
+    },
+    "./continuation": {
+      "types": "./dist/conversation-continuation.d.ts",
+      "import": "./dist/conversation-continuation.js"
+    },
+    "./local-mcp-stdio": {
+      "types": "./dist/local-mcp-stdio.d.ts",
+      "import": "./dist/local-mcp-stdio.js"
     }
   },
   "scripts": {
@@ -22,6 +34,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.0",
+    "@sovereign/control-plane-contract": "workspace:*",
     "@sovereign/runtime-core": "workspace:*",
     "@sovereign/toolkit": "workspace:*",
     "@sovereign/windows-adapter": "workspace:*",

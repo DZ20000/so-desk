@@ -18,6 +18,12 @@ Sovereign keeps **Tasks, Agent ownership, permissions, messages, execution state
 
 ChatGPT Web is one supported connection path. **Sovereign Code Runtime is an independent open-source project and is not affiliated with, endorsed by, or sponsored by OpenAI.** OpenAI and ChatGPT are trademarks of their respective owners.
 
+## Public Windows Portable
+
+The Portable opens **Overview & Connections** by default, with connection setup shown before active tasks. It includes the Windows desktop app, local MCP Runtime, task history, workspace permissions, approvals, and audit records.
+
+Use your own workspace and accounts to connect ChatGPT or Gemini. The package includes the connection controls. Provider credentials, external tunnel clients, operator-specific Telegram relays, and local signing identities are separate deployment components. Skillshare discovery reads a Hub you configure. Android Agent source lives in a separate subproject, and the Portable download is for Windows only.
+
 ## The problem Sovereign addresses
 
 A web conversation is a poor place to store the authoritative state of long-running local work. It can disappear while a command is running, after files have changed, or before another Agent learns what happened.

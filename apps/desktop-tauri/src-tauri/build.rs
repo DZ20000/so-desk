@@ -42,6 +42,11 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "ui_ready",
+            "window_chrome",
+            "task_window_request",
+            "task_window_control_call",
+            "task_window_chrome",
+            "task_window_set_ui_scale",
             "control_call",
             "renderer_preflight_control_call",
             "renderer_update_status",

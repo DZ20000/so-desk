@@ -146,6 +146,21 @@ function fixture(): {
 }
 
 describe("stable capability directory", () => {
+  it("publishes capabilities.search with no required inputs", () => {
+    const { catalog } = fixture();
+    const definition = catalog.definitions.find(
+      (tool) => tool.spec.name === "capabilities.search",
+    );
+    expect(definition?.parse({})).toEqual({});
+    expect(definition?.parse({ query: "git" })).toEqual({ query: "git" });
+    expect(() => definition?.parse({ cursor: "" })).toThrow(z.ZodError);
+
+    const published = catalog.manifest.tools.find(
+      (tool) => tool.name === "capabilities.search",
+    );
+    expect(published?.inputSchema.required).toEqual([]);
+  });
+
   it("searches, paginates, and describes active tools with pack ownership", () => {
     const { catalog, directory } = fixture();
     const search = directory.search({ query: "git", limit: 10 });

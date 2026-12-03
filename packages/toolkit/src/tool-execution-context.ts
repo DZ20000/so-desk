@@ -3,6 +3,8 @@ import type { Principal } from "@sovereign/runtime-core";
 export interface ToolExecutionContext {
   readonly principal: Principal;
   readonly sessionId?: string | null;
+  /** Cancels this invocation when its MCP request or authenticated session ends. */
+  readonly signal?: AbortSignal;
 }
 
 export type ToolExecutionActivityPhase = "started" | "completed";

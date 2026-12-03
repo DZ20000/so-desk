@@ -21,89 +21,10 @@ import {
 
 import { TaskCoordinationStore } from "./task-coordination-store.js";
 
-const identifier = z.string().min(1).max(128);
-const content = z.string().min(1).max(8_000);
-const sequence = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-const messageLimit = z.number().int().min(1).max(100).optional();
-const coordinationKind = z.enum([
-  "message",
-  "question",
-  "request",
-  "handoff",
-  "decision",
-  "notice",
-  "freeze",
-  "release-request",
-  "release-result",
-]);
-const expiresAt = z
-  .string()
-  .min(1)
-  .max(64)
-  .refine(
-    (value) => Number.isFinite(Date.parse(value)),
-    "Expiry must be an ISO date-time.",
-  )
-  .nullable()
-  .optional();
-
-function sourceProperties(): Readonly<
-  Record<string, Readonly<Record<string, unknown>>>
-> {
-  return {
-    sourceTaskId: { type: "string", minLength: 1, maxLength: 128 },
-    sourceSessionId: { type: "string", minLength: 1, maxLength: 128 },
-    sourceAgentId: { type: "string", minLength: 1, maxLength: 128 },
-  };
-}
-
-function messageProperties(): Readonly<
-  Record<string, Readonly<Record<string, unknown>>>
-> {
-  return {
-    kind: {
-      type: "string",
-      enum: [
-        "message",
-        "question",
-        "request",
-        "handoff",
-        "decision",
-        "notice",
-        "freeze",
-        "release-request",
-        "release-result",
-      ],
-    },
-    content: { type: "string", minLength: 1, maxLength: 8_000 },
-    requiresAcknowledgement: { type: "boolean" },
-    expiresAt: {
-      type: ["string", "null"],
-      minLength: 1,
-      maxLength: 64,
-      format: "date-time",
-    },
-    idempotencyKey: { type: "string", minLength: 1, maxLength: 128 },
-  };
-}
-
-function sourceValidation() {
-  return {
-    sourceTaskId: identifier,
-    sourceSessionId: identifier,
-    sourceAgentId: identifier,
-  };
-}
-
-function messageValidation() {
-  return {
-    kind: coordinationKind.optional(),
-    content,
-    requiresAcknowledgement: z.boolean().optional(),
-    expiresAt,
-    idempotencyKey: identifier,
-  };
-}
+import {
+  identifier, sequence, messageLimit, sourceProperties, messageProperties,
+  sourceValidation, messageValidation,
+} from "./task-coordination-tool-inputs.js";
 
 export function createTaskCoordinationTools(
   store: TaskCoordinationStore,
@@ -152,7 +73,7 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.pending",
-        version: "2.0.0",
+        version: "2.1.0",
         title: "Discover pending Task coordination",
         description:
           "Read pending coordination addressed to formal Tasks currently owned by this Agent identity. This does not mark messages read; call inbox for each Task before acting.",
@@ -186,10 +107,10 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.send",
-        version: "2.0.0",
+        version: "2.3.0",
         title: "Send Task coordination",
         description:
-          "Send one idempotent coordination envelope from a Task owned by the calling Agent to another formal Task. Sender identity is verified and never becomes the target Task owner. This is advisory only and does not grant build, publish, install, activation, rollback or restart authority.",
+          "Send one idempotent coordination envelope from a Task owned by the calling Agent to another formal Task. Sender identity is verified and never becomes the target Task owner. Optional expectedRecipientAgentId atomically compares the target owner and binds this envelope to that Agent; omitted means Task-addressed mail. This is advisory only and does not grant build, publish, install, activation, rollback or restart authority.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -200,6 +121,8 @@ export function createTaskCoordinationTools(
           {
             ...sourceProperties(),
             targetTaskId: { type: "string", minLength: 1, maxLength: 128 },
+            expectedRecipientAgentId: { type: "string", minLength: 1, maxLength: 128,
+              description: "Atomically require this current owner and bind delivery to this exact Agent." },
             ...messageProperties(),
           },
           [
@@ -215,6 +138,7 @@ export function createTaskCoordinationTools(
       {
         ...sourceValidation(),
         targetTaskId: identifier,
+        expectedRecipientAgentId: identifier.optional(),
         ...messageValidation(),
       },
       ({ principal, sessionId }, input) =>
@@ -227,7 +151,7 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.broadcast",
-        version: "2.0.0",
+        version: "2.2.0",
         title: "Broadcast Task coordination",
         description:
           "Create a new atomic broadcast to 1-32 explicit Task IDs, or replay an existing batch with its original target set and sending identity. Replay does not reapply new-batch limits or depend on current endpoint assignment. A broadcast is advisory and grants no operational authority.",
@@ -274,10 +198,10 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.inbox",
-        version: "2.0.0",
+        version: "2.1.0",
         title: "Read Task coordination inbox",
         description:
-          "Read one Task inbox in recipient-sequence order. Returned live messages are durably marked delivered and read for this Agent/session; acknowledgement remains explicit when required.",
+          "Read one Task inbox in recipient-sequence order. Exact Agent messages never follow an ownership handoff. Returned live messages are durably marked delivered and read for this Agent/session; acknowledgement remains explicit when required.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -318,10 +242,10 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.outbox",
-        version: "2.0.0",
+        version: "2.1.0",
         title: "Read Task coordination outbox",
         description:
-          "Read coordination sent by one currently owned Task, including queued, read, acknowledged, replied, cancelled, expired and recipient-changed states. A new principal cannot read a previous owner's outbox.",
+          "Read coordination sent by one currently owned Task, including queued, read, acknowledged, replied, cancelled, expired and recipient-changed states. A new principal cannot read a previous owner's outbox; exact mail also remains scoped to its recorded sending Agent.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -360,10 +284,10 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.thread",
-        version: "2.0.0",
+        version: "2.1.0",
         title: "Read Task coordination thread",
         description:
-          "Read one correlation thread visible to the current Task principal. Incoming returned messages are marked read. Task ownership changes never expose a previous principal's thread.",
+          "Read one correlation thread visible to the current Task principal. Incoming returned messages are marked read. Task ownership changes never expose a previous principal's thread or another Agent's exact-addressed messages.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -404,7 +328,7 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.acknowledge",
-        version: "2.0.0",
+        version: "2.1.0",
         title: "Acknowledge Task coordination",
         description:
           "Explicitly acknowledge one coordination envelope after it has been read by the current Task owner.",
@@ -440,7 +364,7 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.acknowledgeThrough",
-        version: "1.0.0",
+        version: "1.1.0",
         title: "Acknowledge Task coordination through cursor",
         description:
           "Acknowledge every read, acknowledgement-required message in one Task inbox through a recipient sequence cursor. Cancelled, expired and unread messages are not changed.",
@@ -480,10 +404,10 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.reply",
-        version: "2.0.0",
+        version: "2.3.0",
         title: "Reply to Task coordination",
         description:
-          "Reply from the current recipient Task into the original correlation thread. Replying also acknowledges the parent. Principal changes fail closed; same-principal Agent handoff remains deliverable.",
+          "Reply from the current recipient Task into the original correlation thread. Replying also acknowledges the parent. Exact Agent mail replies to its original sending Agent and rejects a changed owner. Task-addressed mail retains same-principal handoff; principal changes always fail closed.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -521,7 +445,7 @@ export function createTaskCoordinationTools(
     defineTool(
       {
         name: "tasks.coordination.cancel",
-        version: "1.0.0",
+        version: "1.1.0",
         title: "Cancel sent Task coordination",
         description:
           "Cancel an unacknowledged, unreplied coordination envelope sent by the current Task owner. Cancellation is idempotent and does not alter either Task owner.",

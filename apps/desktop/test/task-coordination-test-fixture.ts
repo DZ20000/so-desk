@@ -3,7 +3,6 @@ import type {
   TaskCoordinationMessage,
   TaskCoordinationOperatorInbox,
 } from "../src/shared.js";
-import type { TaskCoordinationInboxElements } from "../src/renderer/task-coordination-inbox.js";
 
 export const COORDINATION_TEST_TIMESTAMPS = {
   created: "2026-08-30T00:00:00.000Z",
@@ -155,96 +154,5 @@ export function coordinationPage(
     lastSequence: 1,
     nextBeforeSequence: null,
     truncated: false,
-  };
-}
-
-/** The small DOM surface used by the real rendering functions, without a browser. */
-export class InboxTestElement {
-  children: InboxTestElement[] = [];
-  readonly dataset: Record<string, string> = {};
-  readonly attributes = new Map<string, string>();
-  readonly listeners = new Map<string, () => void>();
-  className = "";
-  dateTime = "";
-  disabled = false;
-  hidden = false;
-  scrollTop = 0;
-  replacements = 0;
-  #text = "";
-
-  constructor(readonly tag: string, readonly ownerDocument: InboxTestDocument) {}
-
-  get scrollHeight(): number {
-    return this.children.length * 40;
-  }
-  get textContent(): string {
-    return this.#text + this.children.map((child) => child.textContent).join(" ");
-  }
-  set textContent(value: string) {
-    this.#text = value;
-    this.children = [];
-  }
-  append(...children: InboxTestElement[]): void {
-    this.children.push(...children);
-  }
-  replaceChildren(...children: InboxTestElement[]): void {
-    this.#text = "";
-    this.children = children;
-    this.replacements += 1;
-  }
-  setAttribute(name: string, value: string): void {
-    this.attributes.set(name, value);
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-    if (name === "data-task-id") delete this.dataset.taskId;
-  }
-  addEventListener(name: string, callback: () => void): void {
-    this.listeners.set(name, callback);
-  }
-  focus(): void {
-    this.ownerDocument.activeElement = this;
-  }
-  click(): void {
-    if (this.disabled || this.hidden) return;
-    this.focus();
-    this.listeners.get("click")?.();
-  }
-}
-
-export class InboxTestDocument {
-  activeElement: InboxTestElement | null = null;
-
-  createElement(tag: string): InboxTestElement {
-    return new InboxTestElement(tag, this);
-  }
-}
-
-export function inboxElements() {
-  const document = new InboxTestDocument();
-  const container = document.createElement("div");
-  const pendingCount = document.createElement("span");
-  const unreadCount = document.createElement("span");
-  const snapshotStatus = document.createElement("p");
-  const loadOlderButton = document.createElement("button");
-  const loadOlderStatus = document.createElement("span");
-  const button = document.createElement("button");
-  return {
-    container,
-    pendingCount,
-    unreadCount,
-    snapshotStatus,
-    loadOlderButton,
-    loadOlderStatus,
-    button,
-    elements: {
-      container,
-      pendingCount,
-      unreadCount,
-      snapshotStatus,
-      loadOlderButton,
-      loadOlderStatus,
-    } as unknown as TaskCoordinationInboxElements,
-    refreshButton: button as unknown as HTMLButtonElement,
   };
 }

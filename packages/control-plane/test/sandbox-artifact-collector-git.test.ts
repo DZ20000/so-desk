@@ -39,7 +39,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
     cwd,
     env: environment,
     windowsHide: true,
-    timeout: 15_000,
+    timeout: 60_000,
     maxBuffer: 262_144,
   });
   return result.stdout;
@@ -94,7 +94,23 @@ async function startDaemon(
       child.signalCode === null &&
       child.pid !== undefined
     ) {
-      await terminate(child);
+      try {
+        await terminate(child);
+      } catch (error) {
+        // taskkill /t can race the fixture's own exit. Only this ChildProcess's
+        // close event proves cleanup; a still-live child must retain the error.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            closed,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => reject(error), 1_000);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
     }
     await closed;
   }

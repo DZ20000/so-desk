@@ -236,7 +236,9 @@ export async function terminateChild(child: ChildProcess): Promise<void> {
     return;
   }
   child.kill();
-  await waitForChildExit(child, 2_000);
+  if (!await waitForChildExit(child, 2_000)) {
+    throw new Error("Owned connector process exit could not be confirmed.");
+  }
 }
 
 /**

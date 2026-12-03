@@ -67,12 +67,12 @@ describe("task step integrity", () => {
     },
   );
 
-  it("rejects concurrent running steps", () => {
+  it("accepts concurrent running steps allowed by the registry", () => {
     expect(() =>
       validateTaskStepList([
         step("one", "running"),
         step("two", "running"),
       ]),
-    ).toThrow("more than one running step");
+    ).not.toThrow();
   });
 });

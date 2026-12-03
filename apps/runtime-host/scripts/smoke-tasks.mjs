@@ -13,7 +13,8 @@ import {
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(projectRoot, "..", "..");
-const scriptPath = resolve(projectRoot, "dist", "bundle", "runtime-host.cjs");
+const registrationOnly = process.argv.includes("--registration-only");
+const scriptPath = process.env.SCR_TASK_SMOKE_HOST_BUNDLE ?? resolve(projectRoot, "dist", "bundle", "runtime-host.cjs");
 const nativeAgentPath = resolve(
   workspaceRoot,
   "apps",
@@ -22,7 +23,10 @@ const nativeAgentPath = resolve(
   "bin",
   "SovereignNativeAgent.exe",
 );
-const userDataPath = await mkdtemp(resolve(tmpdir(), "sovereign-runtime-host-task-smoke-"));
+if (registrationOnly) await mkdir(resolve(workspaceRoot, ".sovereign", "scratch"), { recursive: true });
+const userDataPath = await mkdtemp(registrationOnly
+  ? resolve(workspaceRoot, ".sovereign", "scratch", "task-related-host-")
+  : resolve(tmpdir(), "sovereign-runtime-host-task-smoke-"));
 const authorizedWorkspace = resolve(userDataPath, "workspace");
 await mkdir(authorizedWorkspace, { recursive: true });
 const session = randomBytes(32).toString("base64url");
@@ -31,7 +35,7 @@ const child = spawn(process.execPath, [scriptPath], {
   shell: false,
   stdio: ["pipe", "pipe", "pipe"],
   env: {
-    ...process.env,
+    ...(registrationOnly ? Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(SCR_|CONTROL_PLANE_|MCP_)/iu.test(name))) : process.env),
     SCR_CONTROL_SESSION_SECRET: session,
     SCR_CONTROL_USER_DATA_PATH: userDataPath,
     SCR_CONTROL_NATIVE_AGENT_PATH: nativeAgentPath,
@@ -226,9 +230,9 @@ async function callTool(endpoint, mcp, id, name, args) {
   assert(response.status === 200, `${name} returned HTTP ${response.status}.`);
   const body = await response.json();
   assert(body?.result?.isError !== true, `${name} returned an MCP tool error: ${JSON.stringify(body)}`);
-  const text = body?.result?.content?.find((item) => item?.type === "text")?.text;
-  assert(typeof text === "string", `${name} omitted text output.`);
-  return JSON.parse(text);
+  const structured = body?.result?.structuredContent;
+  assert(structured?.schemaVersion === "scr.mcp-tool-result/v2" && Object.hasOwn(structured, "result"), `${name} omitted its structured result.`);
+  return structured.result;
 }
 
 try {
@@ -256,6 +260,8 @@ try {
   assert(typeof authorization === "string", "Connection bundle omitted authorization.");
   const mcp = await initializeMcp(endpoint, authorization);
 
+  const codexLink = { kind: "codex", url: "codex://threads/" + randomUUID(), title: "Local smoke conversation" };
+  const chatgptLink = { kind: "chatgpt", url: "https://chatgpt.com/c/" + randomUUID(), title: "Second smoke conversation" };
   const created = await callTool(endpoint, mcp, 2, "tasks.create", {
     projectRoot: authorizedWorkspace,
     projectName: "Runtime Host Task Smoke",
@@ -268,8 +274,30 @@ try {
     agentId: "runtime-host-smoke-agent",
     agentName: "Runtime Host Smoke Agent",
     idempotencyKey: "runtime-host-task-smoke",
+    ...(registrationOnly ? {} : { relatedConversation: codexLink }),
   });
   assert(created?.title === "Exercise task protocol end to end", "tasks.create returned the wrong task.");
+
+  if (registrationOnly) {
+    const before = await callControl("tasks.get", { taskId: created.id, messageLimit: 20 });
+    const projectsBefore = (await callControl("tasks.snapshot")).projects;
+    assert(before.relatedConversations === undefined, "Registration fixture already had a link.");
+    const registered = await callControl("tool.invoke", { toolName: "tasks.related.register", input: { taskId: created.id, relatedConversation: chatgptLink } });
+    const after = await callControl("tasks.get", { taskId: created.id, messageLimit: 20 });
+    assert(JSON.stringify(after.relatedConversations) === JSON.stringify(registered) && registered[0]?.url === chatgptLink.url,
+      "Workbench registration did not reach the existing Task link reader.");
+    assert(JSON.stringify(after.task) === JSON.stringify(before.task) && JSON.stringify(after.messages) === JSON.stringify(before.messages),
+      "Registration changed Task ownership, presence, activity, lifecycle or messages.");
+    assert(JSON.stringify((await callControl("tasks.snapshot")).projects) === JSON.stringify(projectsBefore), "Registration changed sidebar/project ordering data.");
+    const remoteResponse = await fetch(endpoint, { method: "POST", headers: { ...mcp.headers, "Mcp-Session-Id": mcp.sessionId },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 42, method: "tools/call", params: { name: "tasks.related.register", arguments: { taskId: created.id, relatedConversation: codexLink } } }) });
+    const remote = await remoteResponse.json();
+    assert(remote.result?.isError === true || remote.error !== undefined, "Gateway accepted a local-only registration operation.");
+    assert(JSON.stringify((await callControl("tasks.get", { taskId: created.id, messageLimit: 20 })).relatedConversations) === JSON.stringify(registered), "Rejected Gateway call altered the saved links.");
+    console.log(JSON.stringify({ schemaVersion: "scr.task-related-registration-smoke/v1", passed: true,
+      route: "authenticated workbench tool.invoke -> tasks.related.register -> tasks.get", isolatedTaskId: created.id,
+      registered, taskAndMessagesUnchanged: true, sidebarDataUnchanged: true, gatewayDenied: true, productionChanged: false }));
+  } else {
 
   const listPage = await callTool(endpoint, mcp, 5, "tasks.list", {
     offset: 0,
@@ -292,6 +320,7 @@ try {
   const detail = await callControl("tasks.get", { taskId: created.id, messageLimit: 20 });
   assert(detail?.task?.id === created.id, "tasks.get returned the wrong task.");
   assert(detail?.messages?.[0]?.role === "system", "tasks.get omitted the task creation message.");
+  assert(detail?.relatedConversations?.[0]?.url === codexLink.url, "tasks.get omitted the originating Codex link.");
 
   const userMessage = "Continue the task protocol smoke without operator intervention.";
   const afterUserMessage = await callControl("tasks.message.user", {
@@ -311,6 +340,7 @@ try {
     currentStep: "Acknowledge the queued user message",
     progressCurrent: 2,
     progressTotal: 3,
+    relatedConversation: chatgptLink,
   });
   assert(
     heartbeat?.pendingUserMessages?.some((message) => message.content === userMessage),
@@ -328,6 +358,9 @@ try {
     finalDetail?.messages?.at(-1)?.content === "Task protocol smoke message acknowledged.",
     "Agent task message did not cross the MCP-to-control bridge.",
   );
+  assert(finalDetail.relatedConversations?.length === 2 && finalDetail.relatedConversations[0].url === chatgptLink.url,
+    "Task links did not cross the MCP-to-control bridge in recorded order.");
+  }
 
   await callControl("shutdown");
   const closedResult = await Promise.race([

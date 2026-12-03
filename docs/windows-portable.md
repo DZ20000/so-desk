@@ -30,7 +30,7 @@ A matching checksum checks the downloaded bytes against the accompanying release
 1. Install the Microsoft Edge WebView2 Runtime if it is not already available: https://developer.microsoft.com/microsoft-edge/webview2/
 2. Extract the entire ZIP to a writable directory and run SovereignCodeRuntime.exe from that directory.
 3. Keep the node and native subdirectories beside the executable. Moving only the executable breaks its embedded runtime.
-4. Configure your own workspace and optional connections in the application. The download contains no preconfigured user workspace, credentials, browser profile, tunnel configuration, or local Tasks database.
+4. The application opens **Overview & Connections** by default. Use the connection controls at the top to configure your own workspace and optional providers. The download contains no preconfigured user workspace, credentials, browser profile, tunnel configuration, or local Tasks database.
 
 Node.js is bundled. End users do not need Node, pnpm, Rust, or a compiler to start this package. The native helper uses the Windows .NET Framework runtime. The optional official tunnel client, Python tools, Docker, and semantic-analysis sidecars are separate installations and are not included.
 

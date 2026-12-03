@@ -9,9 +9,9 @@ interface AssistantHistoryBatch {
 }
 
 /**
- * Prepare synthetic history strictly below the real global retention boundary.
- * This is test setup, not a batching API. Live triggers, foreign keys and normal
- * durability remain enabled. Boundary crossings must use the real TaskRegistry.
+ * Prepare synthetic history for pagination and search tests.
+ * This is test setup, not a batching API. Foreign keys, transactions and normal
+ * durability remain enabled; production history has no count-based expiry.
  */
 export function seedAssistantHistory(
   databasePath: string,
@@ -34,7 +34,7 @@ export function seedAssistantHistory(
         FROM tasks WHERE id = ?
       `);
       const plans = batches.map((batch) => {
-        assert.ok(Number.isSafeInteger(batch.count) && batch.count > 0);
+        assert.ok(Number.isSafeInteger(batch.count) && batch.count > 0 && batch.count <= 10_000);
         assert.ok(Number.isSafeInteger(batch.taskNumber) && batch.taskNumber > 0);
         const task = taskQuery.get(batch.taskId) as {
           agent_id: string | null; agent_name: string | null;
@@ -44,11 +44,9 @@ export function seedAssistantHistory(
         assert.equal(task.count, 1, "Seed only a newly created Task");
         assert.equal(task.next_message_sequence, 2);
         assert.ok(task.agent_id !== null);
-        assert.ok(task.count + batch.count <= 500, "Seed cannot cross per-Task retention");
         return { batch, task };
       });
       const expectedTotal = total.count + plans.reduce((n, { batch }) => n + batch.count, 0);
-      assert.ok(expectedTotal < 2000, "Seed must remain below global retention");
       const insert = database.prepare(`
         INSERT INTO task_messages (
           id, task_id, sequence, role, agent_id, agent_name, content, created_at, acknowledged_at
@@ -69,17 +67,9 @@ export function seedAssistantHistory(
         update.run(task.next_message_sequence + batch.count, createdAt, batch.taskId);
         updateProject.run(createdAt, batch.taskId);
       }
-      // Read the trigger-maintained counters; never manufacture or repair them.
-      const storedTotal = database.prepare(`
-        SELECT message_count FROM task_message_retention_totals_v1 WHERE key = 'all'
-      `).get() as { message_count: number } | undefined;
-      assert.equal(storedTotal?.message_count, expectedTotal);
-      const mismatches = database.prepare(`
-        SELECT t.id FROM tasks t
-        LEFT JOIN task_message_retention_counts_v1 c ON c.task_id = t.id
-        WHERE COALESCE(c.message_count, 0) != (SELECT COUNT(*) FROM task_messages m WHERE m.task_id = t.id)
-      `).all();
-      assert.equal(mismatches.length, 0, "Seed counters must match stored messages");
+      const storedTotal = database.prepare("SELECT COUNT(*) AS count FROM task_messages")
+        .get() as { count: number };
+      assert.equal(storedTotal.count, expectedTotal);
       database.exec("COMMIT;");
     } catch (error) {
       database.exec("ROLLBACK;");

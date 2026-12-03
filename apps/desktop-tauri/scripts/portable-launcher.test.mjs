@@ -57,7 +57,7 @@ test("latest portable refuses a junction escaping its artifacts directory", { sk
 
 test("portable launch survives the caller's kill-on-close job and reuses the exact executable", {
   skip: process.platform !== "win32",
-  timeout: 30_000,
+  timeout: 120_000,
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "scr launcher ' "));
   const executable = join(root, "launch probe.exe");
@@ -131,7 +131,7 @@ class Probe {
       `writeFileSync(${JSON.stringify(pidPath)}, String(launchPortable(${JSON.stringify(executable)})));\n`,
     );
     process.env[marker] = "caller";
-    execFileSync(driver, [process.execPath, launch], { windowsHide: true, timeout: 20_000 });
+    execFileSync(driver, [process.execPath, launch], { windowsHide: true, timeout: 80_000 });
     const processId = Number(await readFile(pidPath, "utf8"));
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {

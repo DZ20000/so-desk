@@ -65,7 +65,7 @@ A portable build can be registered, but its folder must remain at exactly the sa
 
 **ChatGPT Connection → Primary OpenAI control-plane proxy** accepts an HTTP or HTTPS proxy URL supported by the official connector. This single-route mode remains the default when the destination network requires a proxy.
 
-In **Full** interface mode, Sovereign can also store a protected backup proxy. Classified failover is intended only when primary and backup are genuinely independent endpoints or exits; two ports owned by the same local proxy process are not automatically independent failure domains. Direct fallback is disabled by default and requires explicit opt-in because it may change egress location and service reachability.
+In **Workbench** interface mode, Sovereign can also store a protected backup proxy. Classified failover is intended only when primary and backup are genuinely independent endpoints or exits; two ports owned by the same local proxy process are not automatically independent failure domains. Direct fallback is disabled by default and requires explicit opt-in because it may change egress location and service reachability.
 
 Sovereign applies the active route only to the connector's OpenAI control-plane requests:
 

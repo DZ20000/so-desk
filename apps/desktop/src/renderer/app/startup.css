@@ -1,0 +1,22 @@
+/* Recovery must work before the application stylesheet or React can load. */
+.startup-state {
+  position: fixed; inset: 0; z-index: 100; display: grid; place-content: center; justify-items: center; gap: 8px;
+  padding: 24px; font: 14px/20px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  background: Canvas; color: CanvasText; text-align: center;
+}
+.startup-state[hidden], .startup-state [hidden] { display: none; }
+.startup-message { margin: 0; font-weight: 600; }
+.startup-detail {
+  margin: 0; max-width: 60ch; max-height: min(35vh, 240px); overflow: auto;
+  opacity: 0.75; font-size: 12px; line-height: 16px; overflow-wrap: anywhere;
+}
+.startup-detail::-webkit-scrollbar { width: 6px; height: 6px; }
+.startup-detail::-webkit-scrollbar-track { background: transparent; }
+.startup-detail::-webkit-scrollbar-thumb { border-radius: 6px; background: color-mix(in srgb, CanvasText 25%, transparent); }
+.startup-close {
+  appearance: none; margin-top: 8px; height: 32px; padding: 0 12px; border: 1px solid GrayText;
+  border-radius: 6px; background: ButtonFace; color: ButtonText; font: inherit; cursor: pointer;
+}
+.startup-close:hover:not(:disabled) { background: color-mix(in srgb, ButtonFace 90%, CanvasText); }
+.startup-close:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+.startup-close:disabled { opacity: 0.6; cursor: default; }

@@ -64,9 +64,10 @@ pnpm typecheck
 pnpm exec vitest run <affected-test-files>
 pnpm test:visual
 pnpm verify:push
+pnpm test:native
 ```
 
-Choose checks appropriate to the changed behavior. The public source workflow performs dependency installation, type checks, TypeScript integration tests, Tauri Rust/recovery tests, Android unit tests, native-resource preparation, and dependency audits; it does not perform installation, device acceptance, or live desktop acceptance. Packaging, installation, live desktop input, UAC, Tunnel routing, and real-device behavior require separate acceptance; do not infer them from source tests.
+`pnpm verify:push` runs type checks, fast Vitest checks, and the source structure audit. `pnpm test:native` prepares the runtime and runs the serial launcher and real Windows/Runtime integration lane. Installer and portable builds run that lane once, after their existing runtime preparation. The default Vitest command still includes every test; the explicit `--mode push` and `--mode native` selections share one file list in `vitest.config.ts`. Choose checks appropriate to the changed behavior. The public source workflow performs dependency installation, type checks, TypeScript integration tests, Tauri Rust/recovery tests, Android unit tests, native-resource preparation, and dependency audits; it does not perform installation, device acceptance, or live desktop acceptance. Packaging, installation, live desktop input, UAC, Tunnel routing, and real-device behavior require separate acceptance; do not infer them from source tests.
 
 Record in the pull request:
 

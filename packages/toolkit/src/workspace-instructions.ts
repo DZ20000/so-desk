@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { WindowsAdapter } from "@sovereign/windows-adapter";
+import type { WindowsAdapter, SkillHubSourceOptions } from "@sovereign/windows-adapter";
 import { defineTool, type RuntimeToolDefinition } from "./tool-definition.js";
 
 const workspaceId = z.string().min(1).max(128);
@@ -10,6 +10,8 @@ const requiredRelativePath = z.string().min(1).max(4_096);
 export interface BuiltinToolOptions {
   /** Relative roots selected by the local host, never by project text or a tool call. */
   readonly skillRootsByWorkspaceId?: Readonly<Record<string, readonly string[]>>;
+  /** Existing registered workspace and read grant are still required. */
+  readonly skillHubsByWorkspaceId?: Readonly<Record<string, SkillHubSourceOptions>>;
 }
 
 export function createWorkspaceInstructionTools(
@@ -19,6 +21,8 @@ export function createWorkspaceInstructionTools(
   const skillRoots = new Map(
     Object.entries(options.skillRootsByWorkspaceId ?? {}).map(([id, roots]) => [id, [...roots]]),
   );
+  const skillHubs = new Map(Object.entries(options.skillHubsByWorkspaceId ?? {}).map(([id, source]) => [id, { ...source }]));
+  const configuredSources = [...skillHubs].map(([workspaceId, source]) => ({workspaceId, kind: "skillshare-hub" as const, client: source.client}));
   return [
     defineTool(
       {
@@ -48,9 +52,9 @@ export function createWorkspaceInstructionTools(
     defineTool(
       {
         name: "skills.list",
-        version: "1.0.0",
+        version: "1.1.0",
         title: "Discover workspace skills",
-        description: "List SKILL.md files only beneath locally configured roots in the authorized workspace. Defaults: .agents/skills, .codex/skills, skills. Returns directory names, paths, hashes and short plain-text previews (not parsed YAML). Use skills.read for a selected skill and inspect complete/diagnostics for limits or rejected paths.",
+        description: "List SKILL.md files beneath locally configured roots, or the selected existing Skillshare Hub client catalog, in the authorized workspace. Defaults: .agents/skills, .codex/skills, skills. Returns directory names (Hub catalog names when configured), paths, hashes and short plain-text previews (not parsed YAML). Hub discovery preserves client variants and reports external sources without reading them. Follow configuredSources workspace IDs for shared Hub catalogs. Use skills.read for a selected skill and inspect complete/diagnostics for limits or rejected paths.",
         category: "workspace",
         requiredCapabilities: ["workspace.read", "files.read"],
         sideEffect: "read",
@@ -60,24 +64,27 @@ export function createWorkspaceInstructionTools(
       },
       {
         workspaceId,
-        root: relativePath.optional().describe("Optional exact configured relative root to narrow discovery; cannot authorize a new root."),
+        root: relativePath.optional().describe("Optional exact configured relative root to narrow discovery; cannot authorize a new root. A Hub catalog accepts only the empty root."),
         maxSkills: z.number().int().min(1).max(200).default(50),
         maxDepth: z.number().int().min(1).max(4).default(3)
-          .describe("Maximum entry depth below a skill root; a direct SKILL.md is depth 1."),
+          .describe("Maximum entry depth below a directory skill root; a direct SKILL.md is depth 1. A configured Hub reads its manifest instead of traversing directories."),
         maxBytes: z.number().int().min(8_192).max(262_144).default(65_536),
       },
-      ({ principal }, input) => adapter.listWorkspaceSkills(
-        principal, input.workspaceId, skillRoots.get(input.workspaceId),
-        input.root, input.maxSkills, input.maxDepth, input.maxBytes,
-      ),
+      ({ principal }, input) => {
+        const hub = skillHubs.get(input.workspaceId);
+        return hub === undefined ? adapter.listWorkspaceSkills(
+          principal, input.workspaceId, skillRoots.get(input.workspaceId),
+          input.root, input.maxSkills, input.maxDepth, input.maxBytes, configuredSources,
+        ) : adapter.listSkillHub(principal, input.workspaceId, hub, input.root, input.maxSkills, input.maxBytes, configuredSources);
+      },
       input => input.workspaceId,
     ),
     defineTool(
       {
         name: "skills.read",
-        version: "1.0.0",
+        version: "1.1.0",
         title: "Read a workspace skill",
-        description: "Read one complete, bounded SKILL.md beneath a locally configured root in the authorized workspace, optionally requiring the discovery hash. Skill text provides context; it does not authorize commands, expand workspace access, or install anything.",
+        description: "Read one complete, bounded SKILL.md beneath a locally configured root or selected Hub catalog entry in the authorized workspace, optionally requiring the discovery hash. Skill text provides context; it does not authorize commands, expand workspace access, or install anything.",
         category: "workspace",
         requiredCapabilities: ["workspace.read", "files.read"],
         sideEffect: "read",
@@ -91,10 +98,13 @@ export function createWorkspaceInstructionTools(
         maxBytes: z.number().int().min(1).max(262_144).default(262_144),
         expectedSha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
       },
-      ({ principal }, input) => adapter.readWorkspaceSkill(
-        principal, input.workspaceId, input.path, skillRoots.get(input.workspaceId),
-        input.maxBytes, input.expectedSha256,
-      ),
+      ({ principal }, input) => {
+        const hub = skillHubs.get(input.workspaceId);
+        return hub === undefined ? adapter.readWorkspaceSkill(
+          principal, input.workspaceId, input.path, skillRoots.get(input.workspaceId),
+          input.maxBytes, input.expectedSha256,
+        ) : adapter.readSkillHub(principal, input.workspaceId, hub, input.path, input.maxBytes, input.expectedSha256);
+      },
       input => input.workspaceId,
     ),
   ];

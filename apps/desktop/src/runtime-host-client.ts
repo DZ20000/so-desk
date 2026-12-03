@@ -1,3 +1,4 @@
+import { createTaskContinuationApi } from "./task-continuation-api.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -31,8 +32,16 @@ import {
   type DesktopRunRecord,
   type DesktopRunSummary,
   type DesktopRuntimeState,
+  type DesktopTaskAttachmentCapabilities,
+  type DesktopTaskAttachmentBatch,
+  type DesktopTaskAttachmentInspection,
+  type DesktopTaskUserMessageWithAttachmentsInput,
   type DesktopTaskDetail,
   type DesktopTaskWorkspaceSnapshot,
+  type DesktopTaskWorkspaceSearch,
+  type DesktopTaskArchiveFilter,
+  type DesktopTaskOrganizationCommand,
+  type DesktopTaskOrganizationResult,
   type TaskCoordinationOperatorInbox,
   type DesktopSecureTunnelAutomationInput,
   type DesktopSecureTunnelConfigurationInput,
@@ -40,6 +49,8 @@ import {
   type ProtocolResponse,
   type ShellRequestMethod,
 } from "@sovereign/control-plane-contract";
+
+import { attachmentRequest } from "./task-attachment-files.js";
 
 const MAX_LOG_CHARACTERS = 32_768;
 
@@ -138,6 +149,7 @@ async function terminateProcessTree(child: ChildProcessWithoutNullStreams): Prom
 }
 
 export class RuntimeHostClient {
+  readonly taskContinuation = createTaskContinuationApi((method, params) => this.#call(method, params));
   readonly #options: RuntimeHostClientOptions;
   readonly #sessionSecret = randomBytes(32).toString("base64url");
   readonly #pendingControl = new Map<string, PendingControlCall>();
@@ -347,12 +359,22 @@ export class RuntimeHostClient {
   async taskWorkspaceSnapshot(
     offset = 0,
     limit = 64,
+    archiveFilter?: DesktopTaskArchiveFilter,
+    search?: DesktopTaskWorkspaceSearch,
   ): Promise<DesktopTaskWorkspaceSnapshot> {
-    return await this.#call("tasks.snapshot", { offset, limit }) as DesktopTaskWorkspaceSnapshot;
+    return await this.#call("tasks.snapshot", { offset, limit, archiveFilter, query: search?.query, searchMode: search?.searchMode, cursor: search?.cursor }) as DesktopTaskWorkspaceSnapshot;
   }
 
-  async taskDetail(taskId: string, messageLimit = 200, beforeSequence?: number): Promise<DesktopTaskDetail> {
-    return await this.#call("tasks.get", { taskId, messageLimit, ...(beforeSequence === undefined ? {} : { beforeSequence }) }) as DesktopTaskDetail;
+  async organizeTasks(input: DesktopTaskOrganizationCommand): Promise<DesktopTaskOrganizationResult> {
+    return await this.#call("tasks.organize", input) as DesktopTaskOrganizationResult;
+  }
+
+  async taskDetail(taskId: string, messageLimit = 200, beforeSequence?: number | string): Promise<DesktopTaskDetail> {
+    return await this.#call("tasks.get", { taskId, messageLimit, ...(beforeSequence === undefined ? {} : typeof beforeSequence === "string" ? { beforeCursor: beforeSequence } : { beforeSequence }) }) as DesktopTaskDetail;
+  }
+
+  async openRelatedConversation(taskId: string, url: string): Promise<void> {
+    await this.#call("tool.invoke", {toolName:"tasks.related.open", input:{taskId,url}});
   }
 
   async taskCoordinationInbox(
@@ -370,6 +392,26 @@ export class RuntimeHostClient {
   async addTaskUserMessage(taskId: string, content: string): Promise<DesktopTaskDetail> {
     return await this.#call("tasks.message.user", { taskId, content }) as DesktopTaskDetail;
   }
+
+  async taskAttachmentCapabilities(): Promise<DesktopTaskAttachmentCapabilities> {
+    return await this.#call("tasks.attachments.capabilities", {}) as DesktopTaskAttachmentCapabilities;
+  }
+  async chooseTaskAttachments(taskId: string): Promise<DesktopTaskAttachmentBatch> {
+    return await this.#call("tasks.attachments.choose", { taskId }) as DesktopTaskAttachmentBatch;
+  }
+  async pasteTaskAttachments(taskId: string): Promise<DesktopTaskAttachmentBatch> {
+    return await this.#call("tasks.attachments.paste", { taskId }) as DesktopTaskAttachmentBatch;
+  }
+  async previewTaskImage(taskId: string, attachmentId: string, offsetBytes = 0, sourceTaskId?: string): Promise<import("@sovereign/control-plane-contract").TaskImagePreview> {
+    return await this.#call("tasks.attachments.preview-image", { taskId, attachmentId, offsetBytes, ...(sourceTaskId === undefined ? {} : { sourceTaskId }) }) as import("@sovereign/control-plane-contract").TaskImagePreview;
+  }
+  async inspectTaskAttachments(taskId: string, attachmentIds: readonly string[], sourceTaskId?: string): Promise<readonly DesktopTaskAttachmentInspection[]> {
+    return await this.#call("tasks.attachments.inspect", { taskId, attachmentIds, ...(sourceTaskId === undefined ? {} : { sourceTaskId }) }) as readonly DesktopTaskAttachmentInspection[];
+  }
+  async addTaskUserMessageWithAttachments(input: DesktopTaskUserMessageWithAttachmentsInput): Promise<DesktopTaskDetail> {
+    return await this.#call("tasks.message.user.with-attachments", input) as DesktopTaskDetail;
+  }
+
 
   async invokeTool(
     toolName: DesktopDirectToolName,
@@ -598,6 +640,12 @@ export class RuntimeHostClient {
     signal: AbortSignal,
   ): Promise<unknown> {
     switch (method) {
+      case "tasks.attachments.choose":
+        if (!this.#options.shell.chooseTaskAttachments) throw new Error("This shell cannot select task attachments.");
+        return await this.#options.shell.chooseTaskAttachments(attachmentRequest(params));
+      case "tasks.attachments.paste":
+        if (!this.#options.shell.pasteTaskAttachments) throw new Error("This shell cannot paste task attachments.");
+        return await this.#options.shell.pasteTaskAttachments(attachmentRequest(params));
       case "workspace.choose":
         return await this.#options.shell.chooseWorkspace();
       case "tunnel.executable.choose":

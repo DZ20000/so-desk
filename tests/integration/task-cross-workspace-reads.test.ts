@@ -6,7 +6,7 @@ import { ToolCatalog } from "../../packages/toolkit/src/index.js";
 import { createTaskTools } from "../../packages/control-plane/src/task-tools.js";
 import { fixture } from "./task-registry-fixture.js";
 
-it("reads owned tasks across sibling workspaces without granting task writes or other-principal reads", async () => {
+it("keeps Task metadata principal-scoped independently of directory access", async () => {
   const { root, workspace, registry } = await fixture();
   const otherRoot = join(root, "home-design-lab");
   await mkdir(otherRoot);
@@ -28,7 +28,9 @@ it("reads owned tasks across sibling workspaces without granting task writes or 
   for (const name of ["tasks.get", "tasks.messages.list"]) {
     await expect(invoke(name, { taskId: hidden.id })).rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
   }
-  await expect(invoke("tasks.update", { taskId: owned.id, agentId: "owner", summary: "Must not change" }))
-    .rejects.toMatchObject({ code: "PATH_ESCAPE" });
-  expect(registry.requiredTask(owned.id).summary).not.toBe("Must not change");
+  await expect(catalog.invoke("tasks.update", { principal: context.principal }, { taskId: owned.id, agentId: "owner", summary: "Owned metadata updated" }))
+    .resolves.toMatchObject({ id: owned.id, summary: "Owned metadata updated" });
+  expect(() => registry.taskForWorkspace(owned.id, workspace)).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
+  await expect(invoke("tasks.update", { taskId: hidden.id, agentId: "other", summary: "Unauthorized" }))
+    .rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
 });

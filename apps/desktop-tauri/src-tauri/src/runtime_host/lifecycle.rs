@@ -64,6 +64,37 @@ impl RuntimeHost {
         }
     }
 
+    pub(crate) fn has_exited(&self) -> Result<bool, String> {
+        let mut child = self.inner.child.lock()
+            .map_err(|_| "Runtime Host child lock is poisoned.".to_string())?;
+        match child.as_mut() {
+            Some(child) => child.try_wait().map(|status| status.is_some()).map_err(|error| error.to_string()),
+            None => Ok(true),
+        }
+    }
+
+    /// The supervisor has fenced new work and checked all owned resources.
+    /// A slow exit remains owned; normal updates never turn it into a forced kill.
+    pub(crate) fn retire_after_drain(&self) -> Result<(), String> {
+        if !self.has_exited()? {
+            let result = self.call_with_timeout("shutdown", json!({}), Duration::from_secs(30));
+            match result {
+                Ok(value) if value.get("shuttingDown").and_then(Value::as_bool) == Some(true) => {
+                    wait_for_owned_exit(&self.inner.child, Duration::from_secs(30))?;
+                }
+                _ if self.has_exited()? => {}, // Exact OS exit settles a lost final reply.
+                Err(error) => return Err(error),
+                Ok(_) => return Err("Runtime Host did not acknowledge its orderly retirement.".into()),
+            }
+        }
+        self.inner.closing.store(true, Ordering::SeqCst);
+        self.inner.healthy.store(false, Ordering::SeqCst);
+        self.inner.approval.deny_all();
+        if let Ok(mut stdin) = self.inner.stdin.lock() { stdin.take(); }
+        if let Ok(mut child) = self.inner.child.lock() { child.take(); }
+        Ok(())
+    }
+
     pub fn shutdown(&self) -> Result<(), String> {
         if self.inner.closing.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -134,6 +165,26 @@ impl RuntimeHost {
     }
 }
 
+fn wait_for_owned_exit(
+    child: &std::sync::Mutex<Option<std::process::Child>>, timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let exited = {
+            let mut owned = child.lock().map_err(|_| "Runtime Host child lock is poisoned.".to_string())?;
+            match owned.as_mut() {
+                Some(process) => process.try_wait().map_err(|error| error.to_string())?.is_some(),
+                None => true,
+            }
+        };
+        if exited { return Ok(()); }
+        if Instant::now() >= deadline {
+            return Err("Runtime Host retirement is still pending; its process was kept alive.".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Drop for RuntimeHostInner {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
@@ -152,6 +203,27 @@ impl Drop for RuntimeHostInner {
 #[cfg(test)]
 mod tests {
     use super::redact_launch_secrets;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_retirement_timeout_keeps_the_exact_child_running() {
+        use std::{os::windows::process::CommandExt, process::{Command, Stdio}, sync::Mutex, time::Duration};
+        let executable = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let child = Command::new(executable).args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000)
+            .spawn().expect("owned harmless fixture");
+        let child = Mutex::new(Some(child));
+        let result = super::wait_for_owned_exit(&child, Duration::from_millis(20));
+        let mut owned = child.lock().unwrap();
+        let process = owned.as_mut().unwrap();
+        let alive = process.try_wait().unwrap().is_none();
+        // Only this test's freshly spawned harmless child is stopped here.
+        let _ = process.kill();
+        let _ = process.wait();
+        assert!(result.is_err());
+        assert!(alive);
+    }
 
     #[test]
     fn removes_this_launch_secrets_before_evidence_reaches_disk() {

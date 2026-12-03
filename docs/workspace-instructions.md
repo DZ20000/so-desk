@@ -137,9 +137,50 @@ await runtime.registerWorkspace({
 
 Here `""` means the registered skill workspace's own root. A client can then request `skills.list` with `workspaceId: "global-skills"`. The target workspace's `observe` profile still rejects writes, even if the serving project has a higher permission profile.
 
-Connection reach is fixed by the Gateway's startup configuration. Registering a workspace or adding it to the discovery-root mapping alone does not grant reach. Existing MCP binding falls back to the connection's bound workspace for an unreachable or unknown requested ID; always inspect the actual returned `workspaceId`. A reachable but unregistered ID fails with `WORKSPACE_NOT_FOUND`.
+Connection reach is fixed by the Gateway's startup configuration. Registering a workspace or adding it to the discovery-root mapping alone does not grant reach. An omitted workspace ID uses the connection's authorized default. An explicit unreachable, unknown or unregistered ID fails with `WORKSPACE_NOT_FOUND`; it never redirects the operation to another directory. Results and activity events identify the workspace actually used.
 
-This configuration is currently a host API feature. There is no automatic scan of user-home skill folders and no new global-skills picker or permission prompt in the desktop UI.
+Directory-root configuration remains a host API feature. Persisted Hub selections are described below. There is no automatic scan of user-home skill folders and no new global-skills picker or permission prompt in the desktop UI.
+
+## Reuse an existing AI Skills Hub / Skillshare catalog
+
+The local host can select an already authorized Hub workspace and a client profile. It reads the existing activated `manifest.json`; it does not run Skillshare, copy skill files, rewrite distribution junctions, install hooks or take ownership of observation-only entries.
+
+```ts
+const runtime = await startGatewayRuntime({
+  bearerToken,
+  workspaceRoot: projectRoot,
+  workspaceId: "project",
+  reachableWorkspaceIds: ["shared-skills"],
+  skillHubsByWorkspaceId: {
+    "shared-skills": { manifestPath: "manifest.json", client: "codex" }
+  }
+});
+await runtime.registerWorkspace({
+  id: "shared-skills",
+  root: explicitlySelectedHubRoot,
+  externalPermissionProfile: "observe"
+});
+```
+
+The desktop host also persists explicitly selected sources in its existing local settings:
+
+```json
+{
+  "skillHubs": [
+    { "root": "X:/AI/SkillsHub", "client": "codex" }
+  ]
+}
+```
+
+An absent setting leaves global skills disabled. This setting grants the connection read access to that narrow Hub directory, so it must reflect the operator's actual directory authorization. It does not inherit the project's higher permission profile. Startup registers these sources at `observe`, preserves the selected execution workspace, and rejects a selected root that now resolves elsewhere. An unavailable Hub is reported without taking the main project offline.
+
+A normal `skills.list` result contains `configuredSources` for locally selected sources reachable by that connection. Follow their `workspaceId` to discover a shared catalog. Registration, reach and the source's own permissions remain separate. A source in host configuration that is not reachable by this connection is not advertised.
+
+Hub entries retain their catalog name, client profile and owner. The reader uses each matching entry's canonical source directory; it does not follow the distribution junction. Same-name Codex and Claude variants remain distinct, and shared variants stay at their existing source. The catalog digest describes the exact manifest read; each skill's digest describes its current `SKILL.md`, not the manifest's historical directory fingerprint.
+
+A project-owned source outside the authorized Hub workspace is returned as a `SOURCE_NOT_AUTHORIZED` diagnostic. The manifest cannot authorize that other directory. Existing file boundaries also reject linked canonical paths. To read an external project skill, use that project's separately authorized workspace; do not copy it into the Hub or widen the Hub grant.
+
+Hub `skills.read` checks that the path still belongs to the selected client's current manifest before reading it, and accepts the same optional discovery hash as ordinary workspace skills. Use `maxSkills: 200` and a suitable `maxBytes` when a larger catalog exceeds the default page; inspect `complete` and diagnostics. A Hub list uses its manifest rather than recursive depth, and an optional `root` must be empty. It reads up to 256 KiB per instruction so a cataloged long skill remains discoverable; the bounded preview and JSON response budget still apply. The catalog's `budget` status describes a directory fingerprint scan that reached its budget. It does not invalidate an otherwise authorized `SKILL.md`; the reader still validates and hashes the current instruction file.
 
 ## File boundaries and validation
 

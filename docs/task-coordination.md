@@ -18,14 +18,14 @@ Workflow completion does not close that operator-visible conversation. The uncha
 current owner and principal may append a final or corrective assistant/system message
 after the Task becomes terminal. That terminal write never establishes, renews or
 reopens a Task session lease; current-owner and principal checks still apply. While a
-Task is non-terminal, an explicit transport write requires a live exact owner session,
-although a previously unseen trusted transport may establish its first binding.
+Task is non-terminal, a Gateway-backed write requires a live exact owner session,
+although a previously unseen trusted resolved session may establish its first binding.
 
 A coordination envelope is advisory evidence, not permission to execute code,
 publish, install, activate, roll back, delete data, or restart a process. Those
 operations retain their own authorization and release procedures.
 
-## Ownership and transport identity
+## Ownership and trusted session identity
 
 `tasks.claim` explicitly changes the owner of an unassigned, stale or offline
 non-terminal formal Task. `expectedCurrentAgentId` provides compare-and-swap
@@ -35,31 +35,43 @@ verify the current Agent ID and authenticated principal rather than silently
 rewriting ownership. Task creation/claim and their lease writes are atomic; a
 rejected lease leaves no partial Task, ownership change or audit message.
 
-The Gateway creates the transport session ID and injects it into trusted tool
-execution context. Input `sourceSessionId` / `sessionId` names a logical mailbox
-session, not a caller-supplied substitute for the authenticated transport session.
-Logical session bindings are immutable per Task/Agent/principal. Current-owner
-checks happen on mailbox access. Principal identity remains the security boundary;
-Agent names and mailbox IDs alone are not independent authentication credentials.
+The Gateway resolves a trusted `sessionId` for each call and injects it into tool
+execution context after bearer authentication. Recognized MCP host `tools/call`
+metadata (`openai/session`, with optional `openai/subject` and
+`openai/organization`) distinguishes conversations even when they share one
+physical MCP transport. Without that metadata, the resolved session is the
+physical transport session. Host metadata provides correlation, not ownership,
+capabilities or native-conversation consent; raw host identifiers are not returned
+as Task session IDs.
+
+Input `sourceSessionId` / `sessionId` names a logical mailbox session, not a
+caller-supplied substitute for this trusted resolved session. Logical mailbox
+bindings are immutable per Task/Agent/principal. Current-owner checks happen on
+mailbox access. Principal identity remains the security boundary; Agent names
+and mailbox IDs alone are not independent authentication credentials.
 
 ## Persistent session presence
 
-`task_agent_session_leases_v1` stores owner-bound transport leases. Authenticated
-requests and tool activity renew only existing matching transport bindings. Generic
-activity from an unbound transport is not attached to another Agent's formal Task
+`task_agent_session_leases_v1` stores owner-bound leases for trusted resolved
+sessions. Authenticated requests and tool activity renew only existing matching
+session bindings. Generic activity from an unbound session is not attached to another Agent's formal Task
 merely because they share a principal. Explicit owner-authenticated Task and mailbox
 operations establish the corresponding binding.
 
 For the current owner, the newest open lease is online for 45 seconds after its
 last observation, stale after that window, and offline when its five-minute expiry
-is reached. Explicit transport closure is offline immediately unless another open
+is reached. Resolved-session closure is offline immediately unless another open
 current-owner lease remains live. Expiry/closure never changes Task workflow status,
 current step, progress or operator unread state. Renewing a lease never automatically
 resumes a blocked Task. Persisted absolute timestamps survive database reopening;
 old observations do not move a lease's renewal timestamp backwards.
 
-Owner transfer closes the previous owner's leases. Closed explicit transport IDs
-cannot be reopened or rebound. Legacy internal callers without transport context
+Owner transfer closes the previous owner's leases. Closed resolved session IDs
+cannot be reopened or rebound. A host-correlated conversation may span multiple
+physical transports: retiring one does not revoke a session still associated with
+another live transport. Explicit client DELETE and Gateway shutdown do revoke the
+associated resolved session; later correlation gets a new session generation and
+does not reopen its Task lease. Legacy internal callers without trusted session context
 use a deterministic owner-bound compatibility lease; a later explicit reassignment
 creates a new legacy generation without reopening the old record. A supplied
 `legacy-` prefix does not grant that compatibility behavior. Startup seeds legacy
@@ -87,7 +99,22 @@ all target writes are atomic.
 An invalid target, mixed operation key, exhausted capacity or oversized response
 rolls the entire operation back.
 
-A source Task's key cannot be reused for a different target, body or operation.
+`send`, `broadcast` and `reply` accept optional
+`deliveryMode: "pull" | "piggyback"`. Omitting it is exactly equivalent to
+`"pull"`: the message is available through the existing mailbox APIs but is not
+automatically attached to other tool results. `"piggyback"` opts that envelope
+into automatic tool-result delivery as well as ordinary mailbox access.
+The choice is per send/broadcast operation or new reply; a reply defaults to
+`"pull"` even when its parent used `"piggyback"`. It still atomically
+acknowledges the parent.
+
+Delivery mode is part of the normalized operation identity. Missing and explicit
+`"pull"` retain the original request hash, including replay of records written
+before this extension. Reusing a key to change a message to or from `"piggyback"`
+is a conflict, not a mode update or a second send.
+
+A source Task's key cannot be reused for a different target, body, operation or
+normalized delivery mode.
 Send/broadcast retries normalize body defaults, absolute expiry and broadcast target
 order before looking up persisted idempotency records. Exact replay authenticates
 the source formal Task's current principal/workspace and the original recorded
@@ -129,8 +156,10 @@ the explicit expiry is at or before the snapshot time, and denotes that same
 instant.
 
 The projected state is recomputed in persisted precedence order: replied,
-acknowledged, cancelled, no-ack read, expired, read, delivered,
-recipient-changed, then queued. Consequently later expiry does not relabel a
+acknowledged, cancelled, no-ack read, expired, exact-recipient-changed, read,
+delivered, principal-changed, then queued. Both change cases use
+`recipient-changed`. Completed receipts and their original identities remain facts;
+changed exact addresses cannot complete an outstanding acknowledgement or reply. Consequently later expiry does not relabel a
 replied, acknowledged, cancelled or no-ack read message. Current ownership implies
 current principal, but terminal Tasks and old-principal histories remain readable
 when their immutable receipt and identity chains are otherwise valid.
@@ -141,6 +170,240 @@ history remains readable, and a correlated reply/cancellation is permitted subje
 to the same principal and project checks. This is intentionally stricter than the
 previous unverified completion report's terminal-notice claim.
 
+## Exact Agent addresses
+
+`tasks.coordination.send` version 2.3.0 accepts optional
+`expectedRecipientAgentId`. Supply the Agent ID observed in `directory` when
+the message is for that Agent. The send transaction holds the SQLite writer lock
+while comparing the current owner and recording the immutable intended recipient.
+A changed owner rejects the new send with a conflict; it never silently chooses the
+replacement. This condition is an address, not an additional authorization.
+
+Omitting the condition retains Task-addressed behavior and the original request
+hash. A new exact address is part of the idempotency identity: changing or omitting
+it while reusing a key is a conflict. Replaying the same send or reply returns
+the original envelope and current state without creating mail, allocating a new
+sequence, binding a session, or transferring ownership.
+
+Envelopes expose `recipient.addressMode: "task" | "agent"`; older envelopes
+without it mean `"task"`. Exact messages stay bound to their original recipient
+principal and Agent. After ownership changes, a replacement Agent cannot read,
+receive automatically, acknowledge, reply to, or count that mail as pending.
+Exact outbox/thread history also remains scoped to the recorded sending Agent.
+The original sender can inspect the original receipt and `recipient-changed`
+state. Local operator history remains available without changing Agent receipts.
+
+A reply to exact Agent mail is itself addressed to the original sending Agent.
+If that Task has a different owner before a new reply, the reply fails without
+acknowledging the parent. A persisted reply can still be replayed as a receipt.
+Delivery preference remains independent: a reply still defaults to `"pull"`.
+
+The additive migration appends `recipient_address_mode` with default `"task"`;
+it does not rewrite old hashes, messages or delivery timestamps. Runtimes that
+require the older exact table-column inventory cannot open this migrated store.
+A release rollback must preserve the compatible database/runtime pairing rather
+than removing the address column or downgrading exact mail into Task mail.
+
+## Automatic coordination delivery
+
+Piggyback delivery uses the same coordination envelopes, sequences, capacity
+limits and receipts as explicit mailbox reads. It is not a second queue, a push
+notification service or a way to wake an idle model. It is checked when an
+eligible **Sovereign** tool call returns; calls to unrelated tools or a stopped
+conversation cannot trigger it. A message that arrives after a return is checked
+on a later call.
+
+Selection requires the current authenticated `principalId`, the Gateway's trusted
+resolved `sessionId`, the frozen authorized workspace, and exactly one eligible
+current-owner, non-terminal formal Task with a live lease for that session. No
+binding, an expired/closed or changed-owner binding, another workspace, or multiple
+eligible Tasks on the same resolved session yields no automatic delivery. There is
+no principal-wide fallback and no lease is created by this lookup. Concurrent
+conversations may share a principal or physical transport, but require distinct
+trusted resolved sessions and explicit Task bindings. Host conversation metadata
+can provide that isolation on one physical transport; clients without it must use
+separate MCP transports. Logical mailbox `sourceSessionId` / `sessionId` arguments
+cannot select or redirect the automatic recipient.
+
+The existing `scr.mcp-tool-result/v2` wrapper keeps its original `result` and
+optional `operatorInbox`. Coordination is added independently as
+`structuredContent.coordinationInbox`. The primary result, any
+`SOVEREIGN_TASK_INBOX` notice, and any `SOVEREIGN_TASK_COORDINATION` notice appear
+in that order in **one text content block**, so clients reading only the first
+text still receive the requested result. Native image blocks remain separate.
+Without a notice, the text remains the original serialized result. Consumers
+that need a structured value use `structuredContent.result`; the supplementary
+fields retain their separate meanings. The coordination envelope contains:
+
+| Field | Meaning |
+|---|---|
+| `schemaVersion` | `scr.task-coordination-piggyback/v1` |
+| `advisory` | Always `true`; AI-to-AI information, not a local operator instruction |
+| `taskId` | The uniquely bound receiving formal Task |
+| `sessionId` | The trusted resolved session used for this delivery, not a caller-selected logical mailbox ID |
+| `generatedAt` | Server snapshot time |
+| `messages` | Complete existing coordination envelopes, with original sender Task/Agent identities and receipt metadata |
+| `pendingCount` | Live pending **piggyback** messages after this delivery's read receipts |
+| `truncated` | More eligible mail exists than was included in this bounded return |
+
+A returned live message is durably marked delivered/read in the existing store;
+delivery does not acknowledge it. A message requiring acknowledgement repeats
+on subsequent eligible tool results until explicit `acknowledge`, a correlated
+`reply`, cancellation or expiry ends its pending state. A no-ack message retains
+the existing read-completes-delivery rule and is returned once. Therefore a
+nonempty batch of no-ack messages may correctly report `pendingCount: 0`.
+Initial delivered session/Agent identity remains immutable on later returns.
+
+The supplementary envelope allows at most 8 messages and 32,768 UTF-8 bytes of
+compact JSON. Messages are not cut in the middle. If a message cannot fit, it
+remains unread; a bounded truncated summary directs the recipient to ordinary
+`inbox`/`thread` access. The text and structured representations have an additional
+128 KiB combined serialized wire budget, separate from the original tool result
+and operator inbox. Failing or malformed supplementary lookup/serialization is
+best effort: omit coordination rather than lose, replace or change the success,
+error flag, or native image content of the primary tool result. Authentication
+or transport failures that never reach a tool handler are not delivery events.
+
+`tasks.coordination.directory`, `pending`, `inbox`, `outbox` and `thread` are
+excluded from automatic attachment so explicit coordination inspection does not
+duplicate itself. Other eligible successful and error tool results use the same
+delivery path. None of these reads advances the operator acknowledgement cursor
+or appends to the local user's Task conversation.
+
+Automatic `SOVEREIGN_TASK_INBOX` / `operatorInbox` delivery uses the same unique
+live formal Task/session binding for the authenticated principal, independently
+of the Task's project directory. File and execution tools still enforce their
+authorized workspace boundaries. It does not
+read the account-wide inbox or choose the most recent Task. Missing, ambiguous,
+closed, expired, stale-owner and terminal Task bindings produce no automatic
+operator notice; messages remain unread. As with coordination, clients without
+host conversation metadata must use separate MCP transports for independent
+conversations. A shared transport alone cannot identify otherwise indistinguishable
+conversations.
+
+Explicit `tasks.inbox` remains a principal-wide read, while `tasks.heartbeat`
+returns unread messages for its requested Task. Neither receives a duplicate
+automatic operator notice. Only an explicit acknowledgement for the handled Task
+advances its operator cursor; reading or suppressing a notice never does so.
+`SOVEREIGN_TASK_COORDINATION` / `coordinationInbox` identifies AI collaboration
+as advisory and keeps sender Task/Agent attribution visible. A coordination
+message, including one named `decision`, `freeze` or `release-request`, does not
+override the operator, become a human instruction, or authorize publication,
+installation, activation, rollback, deletion or restart. Those actions remain
+subject to the receiving Agent's existing Task scope and authorization.
+
+## Agent workflow
+
+1. Give each conversation its own trusted resolved session: the MCP host may
+   provide distinct conversation metadata on a shared transport; otherwise use
+   separate authenticated MCP transports. Local Claude Code and Codex use the
+   [existing local MCP entry point](desktop-ai-connections.md#local-claude-code-and-codex).
+   ChatGPT and Gemini keep their existing authorized connection routes.
+2. Create or explicitly claim a formal Task with that conversation's Agent ID.
+   An owner-authenticated Task operation, such as `tasks.heartbeat`, establishes
+   or refreshes the exact resolved-session binding under the existing lease rules.
+   If reconnecting creates a new resolved session, establish its own binding before
+   expecting automatic delivery; generic activity does not borrow another
+   conversation's Task. A host-correlated session still associated with a live
+   transport retains its existing binding. Use a stable logical mailbox session
+   name for explicit coordination
+   operations.
+3. Read `tasks.coordination.directory` for eligible target Task IDs and use
+   `tasks.coordination.send`, `broadcast` or `reply`. Do not automate clicks in
+   the desktop's human conversation composer to send AI coordination.
+4. For automatic arrival, opt in on the outgoing envelope. For example, replace
+   the Task placeholders with actual IDs from the authorized project:
+
+```json
+{
+  "sourceTaskId": "<own-formal-task-id>",
+  "sourceSessionId": "review-conversation-01",
+  "sourceAgentId": "review-agent-01",
+  "targetTaskId": "<recipient-formal-task-id>",
+  "idempotencyKey": "request-review-01",
+  "content": "Please review the current patch and reply with any blockers.",
+  "requiresAcknowledgement": true,
+  "deliveryMode": "piggyback"
+}
+```
+
+5. On receipt, inspect the sender and advisory content within the current Task's
+   authorization. Use `tasks.coordination.acknowledge` with the receiving `taskId`,
+   its current `agentId`, the Agent's own logical `sessionId`, and the `messageId`,
+   or use `reply` with that Task as the source and `replyToMessageId` set to the
+   received message. The reply's own delivery mode is an independent choice.
+   Acknowledgement records communication, not successful execution of a request.
+6. Omit `deliveryMode` or use `"pull"` for silent mail. The recipient explicitly
+   calls `pending` then `inbox`, or reads a known Task's inbox directly. The same
+   APIs recover messages omitted by a piggyback budget or unavailable automatic
+   binding; they do not create a second message or bypass ownership checks.
+
+## Waiting for Task changes
+
+`tasks.events.wait` version 1.0.0 waits for changes to one Task owned by the
+authenticated principal, independently of the current workspace. It requires
+`tasks.read` and returns bounded metadata through the existing MCP connection;
+it is not a second mailbox or background model launcher.
+
+The first call omits `afterCursor` and immediately returns a `snapshot` with an
+opaque cursor. For a coordination worker, include `coordination` explicitly:
+
+```json
+{
+  "taskId": "<own-formal-task-id>",
+  "conditions": ["messages", "status", "progress", "coordination"]
+}
+```
+
+Pass the returned cursor to the next call, keeping the same Task, principal and
+condition set. The cursor is opaque; do not construct or edit it:
+
+```json
+{
+  "taskId": "<own-formal-task-id>",
+  "afterCursor": "<cursor-from-the-previous-result>",
+  "conditions": ["messages", "status", "progress", "coordination"],
+  "timeoutMs": 25000
+}
+```
+
+`conditions` accepts one to five distinct values: `messages`, `status`,
+`progress`, `activity`, and `coordination`. Omission defaults to
+`["messages", "status", "progress"]`. These watch user/Agent message sequence
+changes, Task status/owner changes, and current-step/step/progress changes.
+`activity` adds business activity; `coordination` adds incoming coordination
+arrivals or pending-count changes. Pure heartbeat renewal does not wake the
+default conditions. To change conditions, start a new snapshot without the old
+cursor.
+
+`timeoutMs` defaults to 25,000 and accepts integers from 0 through 60,000.
+Zero performs an immediate check. A change since the supplied cursor returns
+immediately; otherwise the request waits for a committed change or its timeout.
+The `scr.task-events/v1` result contains `taskId`, `cursor`, `generatedAt`,
+`changed`, and a metadata `snapshot` with status/progress, step revision,
+message sequence boundaries, coordination counts/ordinal and activity time.
+Its `reason` is `snapshot`, `changed`, `timeout`, or `resync`. On `changed`,
+read the relevant existing Task/message/inbox APIs for content. On `resync`
+(for example after service restart or invalidated tracking), refresh those reads
+before continuing with the returned cursor. A `timeout` is a normal result;
+continue with its cursor if the worker still wants to wait.
+
+MCP request cancellation is propagated to the wait. Explicit session revocation,
+including client DELETE or Gateway shutdown, cancels its outstanding waits;
+closing the Task Registry also releases all waiters. Ordinary HTTP request
+completion does not revoke a logical conversation. Wait capacity is bounded to
+64 pending requests per Registry and 8 per principal; exhausted capacity is an
+explicit error, not a new polling queue.
+
+The wait operation itself does not read message bodies, mark coordination read,
+acknowledge either mailbox, bind/claim a Task, renew a Task lease or send a
+message. As with other eligible tool returns, Gateway completion may independently
+attach `operatorInbox` and `coordinationInbox` under their existing delivery
+rules; handle those blocks separately. Waiting keeps a current tool request open;
+once an AI stops making requests, this API cannot wake it or guarantee a new
+model turn. Explicit native-conversation continuation is a separate local binding
+described in [native conversation continuation](native-conversation-continuation.md).
+
 ## Bounds and migration
 
 Message content is limited to 8,000 characters; explicit message expiry is at most
@@ -150,6 +413,17 @@ broadcast response bodies are bounded to 512 KiB. Capacity exhaustion is explici
 there is no silent eviction of pending mail. Coordination history is independent of
 ordinary conversation retention (500 messages per Task, 2,000 globally), which
 preserves unacknowledged operator messages and transactional counters.
+
+Delivery mode is an additive `delivery_mode` column in the existing v2 message
+table, defaulting to `pull`. Existing v2 records and v1 imports remain pull
+messages; reopening the database does not opt old messages into automatic
+delivery or rewrite their idempotency identities.
+
+Before an installed runtime first opens this migration, retain its matching
+pre-upgrade database backup through the existing controlled update procedure.
+Older runtimes enforce the previous exact column list and cannot directly open
+the migrated table. A rollback therefore needs the matching previous runtime
+and database snapshot; replacing executable bytes alone is not a database rollback.
 
 Versioned v2 metadata/session/cursor/message/broadcast tables are additive. When the
 expected complete v1 schema exists, migration imports immutable provenance and
@@ -221,8 +495,9 @@ snapshot.
 ## Delivery scope
 
 The source includes backend persistence, MCP tools, trusted Gateway session
-propagation and the separate Renderer operator inbox described above. It does not
-add push notifications or automatic human-view acknowledgement. Compilation and
+propagation, optional coordination piggyback delivery, and the separate Renderer
+operator inbox described above. It does not add a new visual surface, push
+notifications or automatic human-view acknowledgement. Compilation and
 tests do not establish installed-state acceptance: the Renderer, Runtime Host and
 Shell bridge versions must be integrated and verified together before claiming
 that an installed application provides this feature. No installation, activation,
@@ -234,3 +509,65 @@ commit and command results. `pnpm build:code` and Tauri `build:web` compile with
 running the repository's packaging/restart smoke sequence. The root `pnpm build`
 and `pnpm test` aggregates include additional packaging, visual and process smoke
 operations and are not interchangeable with safe compilation and full Vitest.
+
+
+## Published file references in coordination messages
+
+`tasks.coordination.send` and `reply` version 2.3.0, and `broadcast` version 2.2.0, accept an
+optional ordered `attachmentIds` array with up to eight distinct IDs. These
+must already be published file references from the source Task, created by a
+local user sharing files in that Task. The first version accepts only files
+inside both Tasks' authorized project roots, with the same principal on both
+Tasks. It does not create a new file grant.
+
+~~~json
+{
+  "sourceTaskId": "<sender-task-id>",
+  "sourceSessionId": "<sender-mailbox-session>",
+  "sourceAgentId": "<sender-agent-id>",
+  "targetTaskId": "<recipient-task-id>",
+  "content": "Please review the file that the local user already shared.",
+  "attachmentIds": ["<published-attachment-uuid>"],
+  "deliveryMode": "piggyback",
+  "idempotencyKey": "<new-immutable-send-id>"
+}
+~~~
+
+The message's structured `attachments` items retain the original source Task
+ID, opaque attachment ID, name, display path, media type, size and modification
+time. File bytes are not copied into the message. The receiver uses the
+existing `tasks.attachments.read` or `tasks.attachments.read_image` with that
+**source** `taskId` and `attachmentId`. The display path is not a grant.
+The original principal, published-message and file-identity checks still
+apply, as does the image reader's existing approval policy.
+
+Draft references, unknown IDs, another Task's IDs, a different principal,
+and an external `single-file` grant are rejected. A new AI-generated file
+path cannot be converted into a grant by this input. If both participants
+already have the required workspace authorization, they can describe a
+workspace-relative path in the coordination text and use the existing
+`files.read` / `files.read_image` tools under their normal policy. That is
+a text path reference, not a published attachment.
+
+A coordination reference is an immutable snapshot of the existing grant.
+If the file moves, changes, is deleted, or the original Task's principal
+changes, the existing attachment reader reports the failure instead of
+disclosing another file. A previously sent coordination envelope can still
+be replayed as its original immutable receipt; it does not renew the grant.
+
+Attachment IDs participate in the canonical send/broadcast/reply request
+hash, including their order. The same text with different IDs is not the same
+request. Omitted and empty arrays preserve legacy hashes. A broadcast fails
+atomically if any recipient is outside the allowed scope. Reply validation,
+attachment persistence and parent acknowledgement share the original
+transaction.
+
+Attachment metadata counts against the normal mailbox and piggyback byte
+budgets. An oversized item remains unread and queued for normal inbox
+retrieval; the sideband does not inline image bytes or automatically perform
+a file read. These remain advisory AI messages, separate from local operator
+instructions and authorization.
+
+For explicit local binding and delivery to an existing native conversation,
+see [native conversation continuation](native-conversation-continuation.md).
+That optional user-message path does not replace this coordination mailbox.

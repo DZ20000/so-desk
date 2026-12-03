@@ -1,4 +1,6 @@
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   mkdtemp,
   readdir,
@@ -13,6 +15,7 @@ import { join, parse } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createRuntimeCandidate } from "../scripts/create-runtime-candidate.mjs";
+import { verifyRuntimeCandidatePackage } from "../scripts/runtime-host-release-index-format.mjs";
 
 const cleanupPaths: string[] = [];
 const SIGNATURE_PAYLOAD_SCHEMA_VERSION = "scr.runtime-candidate-signature/v1";
@@ -29,6 +32,7 @@ interface RuntimeCandidateEnvelope {
     readonly createdAtUnixMs: number;
     readonly minimumShellVersion: string;
     readonly runtimeProtocolVersion: number;
+    readonly activationScope?: "tool-definitions";
     readonly component: {
       readonly path: string;
       readonly size: number;
@@ -143,6 +147,8 @@ describe("Runtime candidate package producer", () => {
     expect(envelope.manifestSha256).toBe(
       sha256(canonicalJson(envelope.manifest)),
     );
+    expect(envelope.manifest).not.toHaveProperty("activationScope");
+    expect(envelope.manifestSha256).toBe("d991205d127c6c559f23d22ec1a33114e3894afc468241253ef51e1ab30de8c4");
     const payload = Buffer.from(
       `${SIGNATURE_PAYLOAD_SCHEMA_VERSION}\n${envelope.manifestSha256}`,
       "utf8",
@@ -184,9 +190,34 @@ describe("Runtime candidate package producer", () => {
       { ...options, runtimeProtocolVersion: Number.MAX_SAFE_INTEGER + 1 },
       { ...options, createdAtUnixMs: 0 },
       { ...options, unexpectedOption: true },
+      ...[undefined, null, "runtime-host", "", 1].map(activationScope => ({ ...options, activationScope })),
     ]) {
       await expect(createRuntimeCandidate(invalid)).rejects.toThrow();
     }
+  });
+
+  it("signs explicit tool-only CLI intent and verifies it without changing legacy packages", async () => {
+    const { publicKey, options } = await fixture();
+    execFileSync(process.execPath, [fileURLToPath(new URL("../scripts/create-runtime-candidate.mjs", import.meta.url)),
+      "--release-id", options.releaseId, "--release-sequence", String(options.releaseSequence),
+      "--runtime-host", options.runtimeHostPath, "--private-key", options.privateKeyPath,
+      "--key-id", options.keyId, "--output", options.outputPath,
+      "--minimum-shell-version", options.minimumShellVersion, "--runtime-protocol-version", "1",
+      "--created-at-unix-ms", String(options.createdAtUnixMs), "--activation-scope", "tool-definitions"], { windowsHide: true });
+    const envelopePath = join(options.outputPath, "envelope.json");
+    const envelope = JSON.parse(await readFile(envelopePath, "utf8")) as RuntimeCandidateEnvelope;
+    expect(envelope.manifest.activationScope).toBe("tool-definitions");
+    const verifyPackage = () => verifyRuntimeCandidatePackage({ packageRoot: options.outputPath,
+      trustedKeys: new Map([[options.keyId, { keyId: options.keyId, publicKey, minimum: 1, maximum: null }]]),
+      shellVersion: "1.0.0", runtimeProtocolVersion: 1 });
+    await expect(verifyPackage()).resolves.toMatchObject({ manifestSha256: envelope.manifestSha256 });
+    for (const activationScope of [null, "runtime-host", "", 1]) {
+      await writeFile(envelopePath, canonicalJson({ ...envelope, manifest: { ...envelope.manifest, activationScope } }));
+      await expect(verifyPackage()).rejects.toThrow("activation scope");
+    }
+    const { activationScope: _scope, ...legacy } = envelope.manifest;
+    await writeFile(envelopePath, canonicalJson({ ...envelope, manifest: legacy, manifestSha256: sha256(canonicalJson(legacy)) }));
+    await expect(verifyPackage()).rejects.toThrow("signature is invalid");
   });
 
   it("rejects output at a filesystem root or directly beneath it", async () => {

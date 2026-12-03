@@ -383,11 +383,11 @@ describe("instruction and skill tools over real MCP", () => {
     });
     await put(outside, "private/SKILL.md", "Must not be discovered by this connection.");
     await runtime.registerWorkspace({ id: "global-skills", root: outside, externalPermissionProfile: "observe" });
-    const result = unpack<WorkspaceSkillsResult>(await client.callTool({
+    const result = await client.callTool({
       name: "skills.list", arguments: { workspaceId: "global-skills" },
-    }));
-    // Existing MCP binding intentionally falls back to the connection's own workspace.
-    expect(result).toMatchObject({ workspaceId: "project", skills: [], complete: true });
+    });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).toContain("WORKSPACE_NOT_FOUND");
     expect(JSON.stringify(result)).not.toContain("Must not be discovered");
   });
 });

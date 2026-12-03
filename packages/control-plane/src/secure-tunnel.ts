@@ -1,6 +1,7 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { maintenanceMainExternalTrafficAllowed } from "./maintenance-main-intent.js";
 
 import {
   controlPlaneAttemptHealthFileName,
@@ -101,6 +102,7 @@ export type SpawnConnector = (
 export type TerminateConnector = (child: ChildProcess) => Promise<void>;
 
 export interface SecureTunnelControllerOptions {
+  readonly maintenanceUserDataPath?: string;
   readonly healthUrlFile: string;
   readonly configuredExecutablePath?: string | null;
   readonly packagedExecutablePath?: string;
@@ -118,6 +120,7 @@ export interface SecureTunnelControllerOptions {
 }
 
 export class SecureMcpTunnelController {
+  readonly #maintenanceUserDataPath: string | undefined;
   readonly #healthUrlFile: string;
   readonly #packagedExecutablePath: string | undefined;
   readonly #onStateChanged: (() => void) | undefined;
@@ -166,6 +169,7 @@ export class SecureMcpTunnelController {
   #attemptStartedAtMs = 0;
 
   constructor(options: SecureTunnelControllerOptions) {
+    this.#maintenanceUserDataPath = options.maintenanceUserDataPath;
     this.#healthUrlFile = options.healthUrlFile;
     const attemptInstanceId = normalizeAttemptInstanceId(options.attemptInstanceId);
     this.#attemptDirectory = join(dirname(options.healthUrlFile), `instance-${attemptInstanceId}`);
@@ -568,19 +572,20 @@ export class SecureMcpTunnelController {
     }
     this.#phase = "stopping";
     this.#emit();
-    await this.#terminateConnector(child);
-    this.#flushConnectorLog(generation);
-    await new Promise<void>((resolveClose) => {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        resolveClose();
-        return;
+    try {
+      await this.#terminateConnector(child);
+      this.#flushConnectorLog(generation);
+      if (!await waitForChildExit(child, 3_000)) {
+        throw new Error("Owned connector process exit could not be confirmed.");
       }
-      const timer = setTimeout(resolveClose, 3_000);
-      child.once("close", () => {
-        clearTimeout(timer);
-        resolveClose();
-      });
-    });
+    } catch (error) {
+      // Keep the owned ChildProcess until exit is observed. A timeout must not
+      // permit a maintenance handoff to release its external connection lease.
+      this.#phase = "error";
+      this.#errorMessage = "Owned connector process exit could not be confirmed; connection ownership is retained.";
+      this.#emit();
+      throw new Error(this.#errorMessage, { cause: error });
+    }
     if (this.#child === child) {
       this.#child = null;
     }
@@ -600,7 +605,17 @@ export class SecureMcpTunnelController {
     await rm(this.#attemptDirectory, { recursive: true, force: true }).catch(() => undefined);
   }
 
+  async #maintenanceAllowsStart(): Promise<boolean> {
+    if (this.#maintenanceUserDataPath === undefined) return true;
+    if (await maintenanceMainExternalTrafficAllowed(this.#maintenanceUserDataPath)) return true;
+    await this.stop();
+    this.#errorMessage = "Independent maintenance owns or blocks the external route; connector start is paused.";
+    this.#emit();
+    return false;
+  }
+
   async #startAttempt(options: SecureTunnelStartOptions): Promise<SecureTunnelState> {
+    if (!await this.#maintenanceAllowsStart()) return this.state();
     if (
       this.#child !== null &&
       this.#child.exitCode === null &&
@@ -677,6 +692,7 @@ export class SecureMcpTunnelController {
     const childEnvironment = sanitizeTunnelChildEnvironment(process.env);
     let child: ChildProcess;
     try {
+      if (!await this.#maintenanceAllowsStart()) return this.state();
       child = this.#spawnConnector(this.#executablePath, ["run"], {
         windowsHide: true,
         shell: false,

@@ -1,5 +1,7 @@
 import { ApprovalDecisionState } from "./approval-decision-state.js";
-import type { UiLanguage } from "./localization.js";
+import "./styles/tokens.css";
+import "./approval-window.css";
+type UiLanguage = "en" | "zh-CN";
 import { applyTheme, type UiTheme } from "./ui-theme.js";
 
 let theme: UiTheme = "system";
@@ -12,6 +14,8 @@ try {
     const fontScale = typeof preferences.fontScale === "number" && [1, 1.1, 1.2, 1.3].includes(preferences.fontScale) ? preferences.fontScale : 1;
     const uiScale = typeof preferences.uiScale === "number" && [1, 1.1, 1.25, 1.5].includes(preferences.uiScale) ? preferences.uiScale : 1;
     document.documentElement.style.fontSize = String(14 * fontScale * uiScale) + "px";
+    document.documentElement.dataset.fontScale = String(fontScale);
+    document.documentElement.dataset.uiScale = String(uiScale);
     document.documentElement.dataset.reducedMotion = String(preferences.reducedMotion === true);
     if (preferences.theme === "dark" || preferences.theme === "light") theme = preferences.theme;
   }
@@ -41,6 +45,15 @@ const drop = element<HTMLButtonElement>("approval-drop");
 const close = element<HTMLButtonElement>("approval-close");
 const back = element<HTMLButtonElement>("approval-return");
 const feedback = element("approval-feedback");
+const detailToggle = element<HTMLButtonElement>("approval-detail-toggle");
+const detailPanel = element("approval-detail-panel");
+const lifecycle = new AbortController();
+let detailsExpanded = false;
+function setDetailsExpanded(expanded: boolean): void {
+  detailsExpanded = expanded;
+  detailToggle.setAttribute("aria-expanded", String(expanded));
+  detailPanel.hidden = !expanded;
+}
 let lastRenderKey = "";
 let dismissalFailed = false;
 
@@ -54,6 +67,8 @@ function render(): void {
   const pending = phase === "pending";
   const inactive = phase === "expired" || phase === "uncertain" || phase === "unavailable";
   shell.dataset.phase = phase;
+  shell.dataset.requestId = current?.id ?? "";
+  shell.setAttribute("aria-busy", String(phase === "loading" || phase === "submitting"));
   shell.dataset.risk = handoff ? "handoff" : context?.destructive === true ? "destructive" : "normal";
   shell.classList.toggle("is-flood", current?.burstDetected === true);
   title.textContent = phase === "uncertain" ? copy("This decision is not confirmed", "这次决定尚未确认")
@@ -75,12 +90,20 @@ function render(): void {
             : current?.burstDetected ? copy("Repeated requests", "连续请求")
               : copy("Waiting for a decision", "等待决定");
   const seconds = state.remainingSeconds();
-  const time = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
+  const time = seconds >= 86_400 ? copy("1 day or more", "1 天或更久")
+    : seconds >= 3_600 ? Math.floor(seconds / 3_600) + copy(" hr ", " 小时 ") + Math.floor(seconds % 3_600 / 60) + copy(" min", " 分")
+      : Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  countdown.title = current?.expiresAt ?? "";
   countdown.textContent = current === null ? "—" : (phase === "expired" ? time : copy("Remaining ", "剩余 ") + time);
+  element("approval-requester-label").textContent = copy("Requester", "请求方");
+  element("approval-target-label").textContent = copy("Target", "目标");
+  element("approval-workspace-label").textContent = copy("Workspace", "工作区");
+  element("approval-tool-label").textContent = copy("Tool", "工具");
+  element("approval-workspace-row").hidden = !context?.workspaceId;
   element("approval-requester").textContent = context?.requesterId ?? copy("Unknown requester", "请求方未知");
   element("approval-target").textContent = context?.target.value ?? current?.toolName ?? "—";
   element("approval-tool").textContent = current?.toolName ?? "—";
-  element("approval-workspace").textContent = context?.workspaceId ? context.workspaceId + " · " : "";
+  element("approval-workspace").textContent = context?.workspaceId ?? "";
   element("approval-detail").textContent = current?.detail ?? "";
   element("approval-detail-label").textContent = copy("Request details", "请求详情");
   const level = context === undefined ? "" : (context.permissionLevel === "consequential" ? "L3" : context.permissionLevel === "workspace" ? "L2" : "L1") + " · ";
@@ -100,6 +123,8 @@ function render(): void {
   drop.textContent = copy("Deny all & drop to L1", "全部拒绝并降至 L1");
   close.setAttribute("aria-label", copy("Close", "关闭"));
   back.textContent = copy("Return to approval center", "返回审批中心");
+  allow.classList.toggle("approval-button-primary", context?.destructive !== true);
+  allow.classList.toggle("approval-button-secondary", context?.destructive === true);
   allow.hidden = inactive;
   allow.disabled = !pending;
   deny.disabled = phase === "loading" || phase === "submitting";
@@ -127,15 +152,18 @@ deny.addEventListener("click", () => {
 drop.addEventListener("click", () => { void state.decide("drop-to-l1"); });
 close.addEventListener("click", () => { void dismiss(); });
 back.addEventListener("click", () => { void dismiss(true); });
+detailToggle.addEventListener("click", () => setDetailsExpanded(!detailsExpanded));
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && state.phase !== "submitting") {
     event.preventDefault();
-    void dismiss();
+    if (detailsExpanded) { setDetailsExpanded(false); detailToggle.focus(); }
+    else void dismiss();
   }
-});
+}, { signal: lifecycle.signal });
 const timer = window.setInterval(() => state.tick(), 250);
 window.addEventListener("beforeunload", () => {
   window.clearInterval(timer);
+  lifecycle.abort();
   systemTheme.removeEventListener("change", followSystemTheme);
 }, { once: true });
 void state.load().then(() => { if (state.phase === "pending") deny.focus(); });

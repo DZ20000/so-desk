@@ -19,6 +19,8 @@ export interface DesktopRuntimeTrafficStatus {
 
 export interface DesktopRuntimeCutoverStatus {
   readonly schemaVersion: typeof DESKTOP_RUNTIME_CUTOVER_STATUS_SCHEMA_VERSION;
+  /** Drain/checkpoint reject live managed resources and unfinished completion callbacks. */
+  readonly resourceDrain: "scr.runtime-resource-drain/v1";
   readonly instanceId: string;
   readonly releaseId: string;
   readonly role: DesktopRuntimeCutoverRole;

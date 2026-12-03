@@ -29,6 +29,27 @@ const RUNTIME_FAILURE_FILE: &str = "last-runtime-failure.json";
 /// two minutes including each five-second timeout and the polling sleeps.
 const RUNTIME_PING_FAILURES_BEFORE_RESTART: u8 = 6;
 
+#[cfg(windows)]
+fn current_process_birth() -> Option<String> {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user).ok()?;
+    }
+    Some(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string())
+}
+
+#[cfg(not(windows))]
+fn current_process_birth() -> Option<String> {
+    None
+}
+
 fn routed_source_ip(bind: &str, target: &str) -> Option<IpAddr> {
     let socket = UdpSocket::bind(bind).ok()?;
     socket.connect(target).ok()?;
@@ -140,7 +161,7 @@ fn keep_runtime_failure_evidence(
 fn restart_through_guardian(
     app: &AppHandle,
     lifecycle: &ApplicationLifecycle,
-    runtime: &RuntimeHost,
+    runtime_supervisor: &RuntimeHostSupervisor,
     guardian: &HostGuardian,
     availability: &HostAvailability,
     reason: &str,
@@ -148,9 +169,20 @@ fn restart_through_guardian(
     if !guardian.is_enabled() {
         return false;
     }
+    if runtime_supervisor.recovery_pending() {
+        availability.note_runtime_failure("A Runtime retirement is still pending; automatic restart is deferred.");
+        return false;
+    }
+    // A missed ping is not evidence that the host's background work is idle.
+    // Use the same native transition as a requested restart; it never force-kills.
+    if let Err(error) = runtime_supervisor.retire_for_restart() {
+        availability.note_runtime_failure(&format!(
+            "Host Guardian restart deferred while a Runtime owner is retained: {error}"
+        ));
+        return false;
+    }
     match guardian.prepare_restart(reason) {
         Ok(()) if lifecycle.begin_guardian_restart() => {
-            let _ = runtime.shutdown();
             app.exit(GUARDIAN_RESTART_EXIT_CODE);
             true
         }
@@ -179,6 +211,7 @@ pub(crate) fn start_runtime_health_monitor(
         let mut previous_network_path = network_path_fingerprint();
         let mut network_change_pending = false;
         let mut recorded_failure_instance = None;
+        let shell_birth = current_process_birth();
         loop {
             thread::sleep(Duration::from_secs(5));
             let lifecycle = app.state::<ApplicationLifecycle>();
@@ -187,6 +220,24 @@ pub(crate) fn start_runtime_health_monitor(
             }
 
             let runtime = runtime_supervisor.active();
+            // The fixed worker can request retirement of only its pinned launch.
+            // Reuse the native resource drain; no process is killed on timeout.
+            if shell_birth.as_ref().is_some_and(|birth| {
+                runtime.call("maintenance.worker", json!({ "operation": "recovery-status", "createdAtFileTime": birth }))
+                    .is_ok_and(|value| value.get("requested").and_then(Value::as_bool) == Some(true)
+                        && value.get("processId").and_then(Value::as_u64) == Some(u64::from(std::process::id())))
+            }) {
+                match runtime_supervisor.retire_for_restart() {
+                    Ok(()) => {
+                        lifecycle.begin_intentional_exit();
+                        app.exit(0);
+                        return;
+                    }
+                    Err(error) => availability.note_runtime_failure(&format!(
+                        "Maintenance recovery retained a busy Runtime owner: {error}"
+                    )),
+                }
+            }
             let possible_suspend_or_stall = availability.sample_tick();
             let current_network_path = network_path_fingerprint();
             network_change_pending |= should_wake_tunnel_after_network_path_change(
@@ -209,7 +260,7 @@ pub(crate) fn start_runtime_health_monitor(
                 if restart_through_guardian(
                     &app,
                     &lifecycle,
-                    &runtime,
+                    &runtime_supervisor,
                     &guardian,
                     &availability,
                     reason,
@@ -260,7 +311,7 @@ pub(crate) fn start_runtime_health_monitor(
                         if restart_through_guardian(
                             &app,
                             &lifecycle,
-                            &runtime,
+                            &runtime_supervisor,
                             &guardian,
                             &availability,
                             reason,

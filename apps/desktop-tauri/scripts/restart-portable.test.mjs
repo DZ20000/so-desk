@@ -6,7 +6,7 @@ import {
   assertRestartTargetUnchanged,
   listRestartProcesses,
   selectRestartTarget,
-  stopRestartTree,
+  waitForTreeExit,
   trackRestartTree,
 } from "./restart-portable.mjs";
 
@@ -55,25 +55,29 @@ test("restart refuses an instance that appeared, exited, or changed during prepa
   assert.throws(() => assertRestartTargetUnchanged(snapshot([shell]), { shell: null }), /changed while preparing/);
 });
 
-test("Windows stop rejects mismatched identities and terminates only its identified test process", {
-  skip: process.platform !== "win32", timeout: 30_000,
+test("Windows exit waiting leaves both an unfinished owner and an unrelated process alive", {
+  skip: process.platform !== "win32", timeout: 120_000,
 }, async () => {
-  const target = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { windowsHide: true, stdio: "ignore" });
-  const untouched = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { windowsHide: true, stdio: "ignore" });
+  const start = () => spawn(process.execPath, ["-e", "process.stdin.resume();process.stdin.on('end',()=>process.exit(0))"],
+    { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+  const target = start(), untouched = start();
   try {
     await Promise.all([once(target, "spawn"), once(untouched, "spawn")]);
-    const record = listRestartProcesses().processes.find((item) => item.ProcessId === target.pid);
-    assert.ok(record, "test child must be visible in the current session");
-    assert.deepEqual(stopRestartTree([{ ...record, StartedAt: "2000-01-01T00:00:00.000000Z" }]), []);
-    assert.deepEqual(stopRestartTree([{ ...record, SessionId: record.SessionId + 1 }]), []);
-    assert.deepEqual(stopRestartTree([{ ...record, ExecutablePath: "C:\\unrelated.exe" }]), []);
-    assert.doesNotThrow(() => process.kill(target.pid, 0));
-    const exited = once(target, "exit");
-    assert.deepEqual(stopRestartTree([record]), [target.pid]);
-    await exited;
-    assert.doesNotThrow(() => process.kill(untouched.pid, 0), "unrelated test process must survive");
+    const record = listRestartProcesses().processes.find(item => item.ProcessId === target.pid);
+    assert.ok(record, "owned fixture must be observable");
+    const waiting = await waitForTreeExit([record], 100);
+    assert.ok(waiting.processes.some(item => item.ProcessId === target.pid));
+    assert.ok(waiting.processes.every(item => item.ProcessId !== untouched.pid));
+    assert.doesNotThrow(() => process.kill(target.pid, 0), "expiry must not terminate the owner");
+    assert.doesNotThrow(() => process.kill(untouched.pid, 0), "unrelated fixture must remain alive");
+    const ended = once(target, "exit");
+    target.stdin.end();
+    await ended;
+    assert.equal((await waitForTreeExit(waiting.processes, 3_000)).processes.length, 0);
   } finally {
-    if (target.exitCode === null && target.signalCode === null) target.kill();
-    if (untouched.exitCode === null && untouched.signalCode === null) untouched.kill();
+    for (const child of [target, untouched]) {
+      if (child.exitCode !== null || child.signalCode !== null) continue;
+      const ended = once(child, "exit"); child.stdin.end(); await ended;
+    }
   }
 });

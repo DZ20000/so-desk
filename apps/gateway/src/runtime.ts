@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 export { refreshRegisteredGeminiConnection } from "./gemini-local-connection.js";
+export { createBuiltinTools, createDeveloperEssentialsToolPack } from "@sovereign/toolkit";
 export { createGeminiGatewayBridge } from "./gemini-gateway-bridge.js";
 export { createGeminiTokenVerifier, loadGeminiAuthorizationServer } from "./gemini-oauth.js";
+export { createCapabilityDirectoryTools } from "./capability-directory.js";
 import {
   createServer as createHttpServer,
   type Server as HttpServer,
@@ -34,6 +36,10 @@ import {
   type GatewaySessionActivityEvent,
   type GatewaySessionClosedEvent,
   type GatewayToolInputNormalizer,
+  type GatewayTaskCoordinationInboxProvider,
+  type GatewayTaskCoordinationInboxRequest,
+  type GatewayTaskOperatorInboxProvider,
+  type GatewayTaskOperatorInboxRequest,
   type GatewayTrafficStatus,
 } from "./app.js";
 import {
@@ -42,19 +48,24 @@ import {
   type GatewayWorkspaceRegistration,
   type GatewayWorkspaceRuntime,
   type GatewayWorkspaceSummary,
+  type GatewayRuntimeToolUpdate,
 } from "./runtime-workspace.js";
-import type { ToolPackStatus } from "./tool-pack-manager.js";
+import { ToolPackManager, type ToolPackStatus } from "./tool-pack-manager.js";
 import { assertGatewayBearerToken } from "./bearer-token.js";
 
 // This is the public MCP/catalog cache identity. Bump it for every wire-visible
 // tool or CallToolResult contract change so external connectors must refresh.
-export const RUNTIME_VERSION = "0.1.7";
+export const RUNTIME_VERSION = "0.1.10";
 export type {
   GatewayDrainReport,
   GatewaySessionActivityEvent,
   GatewaySessionClosedEvent,
   GatewayToolInputNormalizationRequest,
   GatewayToolInputNormalizer,
+  GatewayTaskCoordinationInboxProvider,
+  GatewayTaskCoordinationInboxRequest,
+  GatewayTaskOperatorInboxProvider,
+  GatewayTaskOperatorInboxRequest,
   GatewayTrafficStatus,
 } from "./app.js";
 export type { ToolExecutionActivityEvent } from "@sovereign/toolkit";
@@ -62,9 +73,21 @@ export type {
   ExternalToolAuthorizationRequest,
   GatewayRuntimeExtensionContext,
   GatewayRuntimeToolPackFactory,
+  GatewayRuntimeToolUpdate,
   GatewayWorkspaceRegistration,
   GatewayWorkspaceSummary,
 } from "./runtime-workspace.js";
+
+export interface GatewayRuntimeTaskCoordinationInboxRequest extends GatewayTaskCoordinationInboxRequest {
+  /** Frozen authorized root of this external connection, never a model argument
+   * or a later desktop workspace selection. */
+  readonly workspaceRoot: string;
+}
+
+export interface GatewayRuntimeTaskOperatorInboxRequest extends GatewayTaskOperatorInboxRequest {
+  /** Authorized root of the connection, never a tool argument. */
+  readonly workspaceRoot: string;
+}
 
 export interface GatewayRuntimeOptions extends GatewayWorkspaceOptions {
   readonly bearerToken: string;
@@ -73,6 +96,8 @@ export interface GatewayRuntimeOptions extends GatewayWorkspaceOptions {
   readonly port?: number;
   readonly auditPath?: string;
   readonly runPath?: string;
+  /** Trusted host lifecycle option, never a tool argument or workspace setting. */
+  readonly recoverStaleRunsOnStartup?: boolean;
   readonly nativeAgentPath?: string;
   readonly runCompletionNotificationsEnabled?: boolean;
   readonly gatewaySessionPolicy?: GatewaySessionPolicy;
@@ -88,6 +113,12 @@ export interface GatewayRuntimeOptions extends GatewayWorkspaceOptions {
    */
   readonly reachableWorkspaceIds?: readonly string[];
   readonly normalizeExternalToolInput?: GatewayToolInputNormalizer;
+  readonly onTaskCoordinationInbox?: (
+    request: GatewayRuntimeTaskCoordinationInboxRequest,
+  ) => ReturnType<GatewayTaskCoordinationInboxProvider>;
+  readonly onTaskOperatorInbox?: (
+    request: GatewayRuntimeTaskOperatorInboxRequest,
+  ) => ReturnType<GatewayTaskOperatorInboxProvider>;
   readonly onExternalSessionActivity?: (
     event: GatewaySessionActivityEvent,
   ) => void;
@@ -143,6 +174,7 @@ export interface GatewayRuntimeHandle {
   readonly getRun: (runId: string) => RunRecord;
   readonly cancelRun: (runId: string) => RunRecord;
   readonly listOwnedProcesses: () => readonly OwnedRuntimeProcess[];
+  readonly assertCutoverReady: () => void;
   readonly invokeTool: (
     toolName: string,
     input: unknown,
@@ -153,6 +185,9 @@ export interface GatewayRuntimeHandle {
   readonly configureToolPacks: (
     enabled: readonly string[],
   ) => Promise<ToolPackStatus>;
+  /** Trusted lifecycle entry; not exposed through the external tool catalog. */
+  readonly updateToolDefinitions: (prepare: GatewayRuntimeToolUpdate, workspaceId?: string) => Promise<ToolPackStatus>;
+  readonly updateAllToolDefinitions: (prepare: GatewayRuntimeToolUpdate) => Promise<readonly ToolPackStatus[]>;
   readonly stop: () => Promise<void>;
 }
 
@@ -280,6 +315,7 @@ export async function startGatewayRuntime(
     policy,
     audit,
     runStore,
+    recoverStaleRunsOnStartup: options.recoverStaleRunsOnStartup ?? true,
     runCompletionNotifierOptions: {
       enabled: options.runCompletionNotificationsEnabled ?? true,
     },
@@ -291,6 +327,7 @@ export async function startGatewayRuntime(
   let activeWorkspaceId = initialId;
   let stopped = false;
   let registrations: Promise<void> = Promise.resolve();
+  let currentToolUpdate: GatewayRuntimeToolUpdate | undefined;
   const getWorkspace = (id = activeWorkspaceId): GatewayWorkspaceRuntime => {
     const context = contexts.get(id);
     if (context === undefined) {
@@ -360,7 +397,13 @@ export async function startGatewayRuntime(
               basename(toolPackConfigPath),
             ),
       });
-      contexts.set(workspace.id, context);
+      try {
+        const prepare = currentToolUpdate;
+        if (prepare !== undefined) {
+          await context.toolPackManager.updateDefinitions((definitions) => context.prepareToolDefinitions(prepare, definitions));
+        }
+        contexts.set(workspace.id, context);
+      } catch (error) { await context.stop(); throw error; }
     };
     const result = registrations.then(operation, operation);
     registrations = result.catch(() => undefined);
@@ -417,6 +460,14 @@ export async function startGatewayRuntime(
     ...(options.normalizeExternalToolInput === undefined
       ? {}
       : { normalizeToolInput: options.normalizeExternalToolInput }),
+    ...(options.onTaskOperatorInbox === undefined ? {} : {
+      onTaskOperatorInbox: (request: GatewayTaskOperatorInboxRequest) =>
+        options.onTaskOperatorInbox!({ ...request, workspaceRoot: initial.root }),
+    }),
+    ...(options.onTaskCoordinationInbox === undefined ? {} : {
+      onTaskCoordinationInbox: (request: GatewayTaskCoordinationInboxRequest) =>
+        options.onTaskCoordinationInbox!({ ...request, workspaceRoot: initial.root }),
+    }),
   });
   const server = createHttpServer(gateway.app);
   server.keepAliveTimeout = 65_000;
@@ -528,6 +579,25 @@ export async function startGatewayRuntime(
       return adapter.cancelRun(context.internalPrincipal, context.id, runId);
     },
     listOwnedProcesses: () => adapter.ownedProcesses(),
+    assertCutoverReady: () => adapter.assertCutoverReady(),
+    updateToolDefinitions: (prepare, id) => {
+      const context = getWorkspace(id);
+      return context.toolPackManager.updateDefinitions((definitions) => context.prepareToolDefinitions(prepare, definitions));
+    },
+    updateAllToolDefinitions: (prepare) => {
+      const operation = async () => {
+        const statuses = await ToolPackManager.updateDefinitionsAcross([...contexts.values()].map((context) => ({
+          manager: context.toolPackManager, prepare: (definitions) => context.prepareToolDefinitions(prepare, definitions),
+        })));
+        currentToolUpdate = prepare;
+        return statuses;
+      };
+      // Registration and release publication share the existing topology queue:
+      // new contexts inherit the accepted factory before becoming addressable.
+      const result = registrations.then(operation, operation);
+      registrations = result.then(() => undefined, () => undefined);
+      return result;
+    },
     async invokeTool(toolName, input, id) {
       const context = getWorkspace(resolveToolWorkspaceId(toolName, input, id));
       return await context.internalCatalog.invoke(

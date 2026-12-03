@@ -48,6 +48,13 @@ export class TaskCoordinationDiscovery extends TaskCoordinationStoreCore {
     input: TaskCoordinationPendingInput,
     context: TaskCoordinationContext,
   ): TaskCoordinationPending {
+    return this.readSnapshot(() => this.#pendingSnapshot(input, context));
+  }
+
+  #pendingSnapshot(
+    input: TaskCoordinationPendingInput,
+    context: TaskCoordinationContext,
+  ): TaskCoordinationPending {
     const agentId = requiredIdentifier(input.agentId, "Task Agent ID");
     const principalId = requiredIdentifier(context.principalId, "Principal ID");
     const workspaceRoot = this.workspaceRoot(context);

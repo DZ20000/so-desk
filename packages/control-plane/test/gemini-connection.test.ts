@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,7 +119,7 @@ async function fixture(allowAutomaticRestore = true) {
   const manager = new GeminiConnectionManager(options);
   managers.push(manager);
   return {
-    manager, shell, vault, settingsPath, connection, port,
+    manager, shell, vault, settingsPath, connection, port, root,
     owner: (value: boolean) => { authoritative = value; },
     gateway: (value: boolean) => { available = value; },
     holdManifest: (wait: () => Promise<void>) => { manifestWait = wait; },
@@ -128,7 +128,47 @@ async function fixture(allowAutomaticRestore = true) {
   };
 }
 
+async function setMaintenanceOwner(root: string, owner: "maintenance" | "released") {
+  const transactionId = randomUUID(), stateDirectory = join(root, "maintenance", "transactions", transactionId);
+  await mkdir(stateDirectory, { recursive: true });
+  const temporary = join(root, "maintenance", randomUUID() + ".tmp");
+  await writeFile(temporary, JSON.stringify({ schemaVersion: "scr.maintenance-owner/v1",
+    transactionId, manifestSha256: "a".repeat(64), stateDirectory, generation: 1, owner,
+    expiresAt: new Date(Date.now() + 60_000).toISOString() }), { flag: "wx" });
+  await rename(temporary, join(root, "maintenance", "active.json"));
+}
+
 describe("desktop Gemini connection management", () => {
+  it("defers saved Gemini intent during maintenance without contacting discovery", async () => {
+    const f = await fixture();
+    await f.manager.configure(input());
+    await setMaintenanceOwner(f.root, "maintenance");
+    expect(await f.manager.start()).toMatchObject({ phase: "error", listenEndpoint: null });
+    expect(loadGeminiAuthorizationServer).not.toHaveBeenCalled();
+    expect(f.shell.restoreSecret).not.toHaveBeenCalled();
+    expect((await f.readSaved()).enabled).toBe(true);
+    await setMaintenanceOwner(f.root, "released");
+    expect((await f.manager.restore()).phase).toBe("listening");
+    expect(loadGeminiAuthorizationServer).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks ownership after asynchronous secret restoration before OAuth", async () => {
+    const f = await fixture();
+    await f.manager.configure(input());
+    const entered = deferred(), release = deferred();
+    const restore = f.shell.restoreSecret.getMockImplementation()!;
+    f.shell.restoreSecret.mockImplementationOnce(async (encoded) => {
+      entered.resolve(); await release.promise; return restore(encoded);
+    });
+    const starting = f.manager.start();
+    await entered.promise;
+    await setMaintenanceOwner(f.root, "maintenance");
+    release.resolve();
+    expect(await starting).toMatchObject({ phase: "error", listenEndpoint: null });
+    expect(loadGeminiAuthorizationServer).not.toHaveBeenCalled();
+    expect(createGeminiGatewayBridge).not.toHaveBeenCalled();
+  });
+
   it("protects purpose-bound envelopes, keeps short exact subjects, and exposes only saved flags", async () => {
     const f = await fixture();
     expect((await f.manager.read()).phase).toBe("unconfigured");

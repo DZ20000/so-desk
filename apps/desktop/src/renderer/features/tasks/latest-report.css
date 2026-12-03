@@ -1,0 +1,7 @@
+@layer pages {
+  .tasks-latest-report { display: grid; gap: 2px; min-width: 0; width: 100%; text-align: start; }
+  .tasks-latest-report-content { color: var(--fg-primary); font-size: var(--text-body); line-height: var(--leading-body); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .tasks-latest-report[data-compact="true"] .tasks-latest-report-content { -webkit-line-clamp: 1; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-small); }
+  .tasks-latest-report[data-source="no-report"] .tasks-latest-report-content, .tasks-latest-report-content[data-empty] { color: var(--fg-secondary); }
+  .tasks-latest-report-attribution { color: var(--fg-secondary); font-size: var(--text-caption); line-height: var(--leading-caption); overflow-wrap: anywhere; }
+}

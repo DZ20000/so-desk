@@ -1,20 +1,36 @@
-import { createHash, randomUUID } from "node:crypto";
+import { coordinationAttachmentSnapshot, initializeCoordinationAttachments,
+  persistCoordinationAttachments, resolveCoordinationAttachments,
+  type CoordinationAttachmentResolver } from "./task-coordination-attachments.js";
+import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
 import {
-  TASK_COORDINATION_KINDS,
   TASK_COORDINATION_MESSAGE_SCHEMA_VERSION,
   type DesktopTaskSource,
   type DesktopTaskStatus,
   type SendTaskCoordinationMessageInput,
   type SendTaskCoordinationMessageResult,
+  type TaskCoordinationAddressMode,
+  type TaskCoordinationDeliveryMode,
   type TaskCoordinationDeliveryState,
   type TaskCoordinationKind,
   type TaskCoordinationMessage,
 } from "@sovereign/control-plane-contract";
 import { RuntimeError } from "@sovereign/runtime-core";
+
+import {
+  UNSAFE_CONTENT_CONTROL_PATTERN, invalid, isoTimestamp, optionalExpiry,
+  normalizeMessageBody, messageRequestHash,
+} from "./task-coordination-message-body.js";
+export {
+  MAX_CONTENT_LENGTH, MAX_MESSAGE_TTL_MS, COORDINATION_KINDS,
+  UNSAFE_CONTENT_CONTROL_PATTERN, invalid, requiredContent, requiredKind,
+  isoTimestamp, normalizeExpiry, optionalExpiry, normalizeMessageBody,
+  messageRequestHash, requestHash,
+} from "./task-coordination-message-body.js";
+import { migrateCoordinationDeliveryMode } from "./task-coordination-delivery-migration.js";
 
 import { migrateTaskCoordinationV1 } from "./task-coordination-v1-migration.js";
 import { TaskSessionLeaseStore, taskSessionId } from "./task-session-leases.js";
@@ -27,7 +43,6 @@ export const CURSOR_TABLE = `${TABLE_PREFIX}_cursors`;
 export const MESSAGE_TABLE = `${TABLE_PREFIX}_messages`;
 export const BROADCAST_TABLE = `${TABLE_PREFIX}_broadcasts`;
 const MIGRATION_SAVEPOINT = "task_coordination_store_v2_migration";
-export const MAX_CONTENT_LENGTH = 8_000;
 export const MAX_IDENTIFIER_LENGTH = 128;
 export const MAX_AGENT_NAME_LENGTH = 160;
 export const MAX_MAILBOX_LIMIT = 100;
@@ -43,16 +58,12 @@ export const MAX_SESSIONS_PER_TASK = 256;
 export const MAX_TOTAL_MESSAGES = 100_000;
 export const MAX_PENDING_MESSAGES_PER_TASK = 1_000;
 export const MAX_RESPONSE_BYTES = 512 * 1024;
-export const MAX_MESSAGE_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
-export const COORDINATION_KINDS = new Set<string>(TASK_COORDINATION_KINDS);
 export const TERMINAL_STATUSES = new Set<DesktopTaskStatus>([
   "succeeded",
   "failed",
   "cancelled",
 ]);
 export const SAFE_IDENTIFIER_PATTERN = /^[^\s\u0000-\u001f\u007f]{1,128}$/u;
-export const UNSAFE_CONTENT_CONTROL_PATTERN =
-  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
 
 export interface TaskIdentityRow {
   readonly id: string;
@@ -62,6 +73,7 @@ export interface TaskIdentityRow {
   readonly title: string;
   readonly status: DesktopTaskStatus;
   readonly source: DesktopTaskSource;
+  readonly archived_at: string | null;
   readonly agent_id: string | null;
   readonly agent_name: string | null;
   readonly principal_id: string | null;
@@ -70,6 +82,8 @@ export interface TaskIdentityRow {
 }
 
 export interface CoordinationRow {
+  readonly recipient_address_mode: TaskCoordinationAddressMode;
+  readonly delivery_mode: TaskCoordinationDeliveryMode;
   readonly ordinal: number;
   readonly id: string;
   readonly recipient_sequence: number;
@@ -122,6 +136,7 @@ export interface TaskCoordinationContext {
 }
 
 export interface TaskCoordinationStoreOptions {
+  readonly resolveAttachments?: CoordinationAttachmentResolver;
   readonly onChanged?: () => void;
   readonly sessionLeases?: TaskSessionLeaseStore;
 }
@@ -129,10 +144,6 @@ export interface TaskCoordinationStoreOptions {
 export interface InternalSendInput extends SendTaskCoordinationMessageInput {
   readonly correlationId: string;
   readonly replyToMessageId: string | null;
-}
-
-export function invalid(message: string): never {
-  throw new RuntimeError("INVALID_INPUT", message, 400);
 }
 
 export function denied(message: string): never {
@@ -166,28 +177,6 @@ export function requiredAgentName(value: unknown, label: string): string {
   return value;
 }
 
-export function requiredContent(value: unknown): string {
-  if (
-    typeof value !== "string" ||
-    value.trim().length === 0 ||
-    value.length > MAX_CONTENT_LENGTH ||
-    UNSAFE_CONTENT_CONTROL_PATTERN.test(value)
-  ) {
-    return invalid(
-      `Coordination message content must contain 1-${MAX_CONTENT_LENGTH} safe characters.`,
-    );
-  }
-  return value;
-}
-
-export function requiredKind(value: unknown): TaskCoordinationKind {
-  if (value === undefined) return "message";
-  if (typeof value !== "string" || !COORDINATION_KINDS.has(value)) {
-    return invalid("Coordination message kind is unsupported.");
-  }
-  return value as TaskCoordinationKind;
-}
-
 export function requiredSequence(value: unknown, label: string): number {
   if (!Number.isSafeInteger(value) || Number(value) < 0) {
     return invalid(`${label} must be a non-negative safe integer.`);
@@ -207,71 +196,6 @@ export function boundedLimit(
     return invalid(`${label} must be 1-${maximum}.`);
   }
   return parsed;
-}
-
-export function isoTimestamp(value: string | undefined): string {
-  const timestamp = value ?? new Date().toISOString();
-  const parsed = Date.parse(timestamp);
-  if (!Number.isFinite(parsed)) {
-    return invalid("Coordination message timestamp is invalid.");
-  }
-  return new Date(parsed).toISOString();
-}
-
-export function normalizeExpiry(
-  value: string | null | undefined,
-): string | null {
-  if (value === undefined || value === null) return null;
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed))
-    return invalid("Coordination expiry is invalid.");
-  return new Date(parsed).toISOString();
-}
-
-export function optionalExpiry(
-  value: string | null | undefined,
-  createdAt: string,
-): string | null {
-  const normalized = normalizeExpiry(value);
-  if (normalized === null) return null;
-  const parsed = Date.parse(normalized);
-  const created = Date.parse(createdAt);
-  if (parsed <= created) {
-    return invalid("Coordination expiry must be later than message creation.");
-  }
-  if (parsed - created > MAX_MESSAGE_TTL_MS) {
-    return invalid("Coordination expiry may not exceed 30 days.");
-  }
-  return normalized;
-}
-
-export function normalizeMessageBody(
-  input: Pick<
-    SendTaskCoordinationMessageInput,
-    "kind" | "content" | "requiresAcknowledgement" | "expiresAt"
-  >,
-) {
-  const kind = requiredKind(input.kind);
-  return {
-    kind,
-    content: requiredContent(input.content),
-    requiresAcknowledgement: input.requiresAcknowledgement ?? kind !== "notice",
-    expiresAt: normalizeExpiry(input.expiresAt),
-  };
-}
-
-export function messageRequestHash(
-  senderTaskId: string,
-  recipientTaskId: string,
-  body: ReturnType<typeof normalizeMessageBody>,
-  replyToMessageId: string | null,
-): string {
-  return requestHash({
-    senderTaskId,
-    recipientTaskId,
-    ...body,
-    replyToMessageId,
-  });
 }
 
 export function canonicalDirectory(value: string, label: string): string {
@@ -297,16 +221,27 @@ export function pathWithin(root: string, candidate: string): boolean {
   );
 }
 
-export function requestHash(value: Readonly<Record<string, unknown>>): string {
-  return createHash("sha256")
-    .update(JSON.stringify(value), "utf8")
-    .digest("hex");
+/** Task mail follows ownership; exact Agent mail keeps both recorded identity boundaries. */
+export function recipientAddressSql(alias = ""): string {
+  const prefix = alias.length > 0 ? `${alias}.` : "";
+  return `(${prefix}recipient_address_mode = 'task' OR EXISTS (
+    SELECT 1 FROM tasks address_owner
+    WHERE address_owner.id = ${prefix}recipient_task_id
+      AND address_owner.principal_id = ${prefix}recipient_principal_id
+      AND address_owner.agent_id = ${prefix}intended_agent_id
+  ))`;
+}
+
+export function recipientAddressMatches(row: CoordinationRow, task: TaskIdentityRow): boolean {
+  return row.recipient_task_id === task.id && row.recipient_principal_id === task.principal_id &&
+    (row.recipient_address_mode === "task" || row.intended_agent_id === task.agent_id);
 }
 
 function pendingSqlAt(alias: string, timestampExpression: string): string {
   const prefix = alias.length > 0 ? `${alias}.` : "";
   return `(
     ${prefix}cancelled_at IS NULL
+    AND ${recipientAddressSql(alias)}
     AND ${prefix}replied_at IS NULL
     AND (${prefix}expires_at IS NULL OR ${prefix}expires_at > ${timestampExpression})
     AND (
@@ -342,7 +277,7 @@ function messageExpired(row: CoordinationRow, now: string): boolean {
 
 export function deliveryState(
   row: CoordinationRow,
-  principalCurrent: boolean,
+  recipientCurrent: boolean,
   now: string,
 ): TaskCoordinationDeliveryState {
   if (row.replied_at !== null) return "replied";
@@ -350,9 +285,10 @@ export function deliveryState(
   if (row.cancelled_at !== null) return "cancelled";
   if (row.requires_acknowledgement === 0 && row.read_at !== null) return "read";
   if (messageExpired(row, now)) return "expired";
+  if (row.recipient_address_mode === "agent" && !recipientCurrent) return "recipient-changed";
   if (row.read_at !== null) return "read";
   if (row.delivered_at !== null) return "delivered";
-  if (!principalCurrent) return "recipient-changed";
+  if (!recipientCurrent) return "recipient-changed";
   return "queued";
 }
 
@@ -364,12 +300,14 @@ export class TaskCoordinationStoreCore {
   protected readonly database: DatabaseSync;
   protected readonly onChanged: () => void;
   protected readonly sessionLeases: TaskSessionLeaseStore;
+  protected readonly resolveAttachments: CoordinationAttachmentResolver | undefined;
 
   constructor(
     database: DatabaseSync,
     options: TaskCoordinationStoreOptions = {},
   ) {
     this.database = database;
+    this.resolveAttachments = options.resolveAttachments;
     this.onChanged = options.onChanged ?? (() => undefined);
     this.sessionLeases =
       options.sessionLeases ?? new TaskSessionLeaseStore(database);
@@ -489,6 +427,8 @@ export class TaskCoordinationStoreCore {
       ON ${MESSAGE_TABLE} (correlation_id, ordinal);
     `);
 
+    initializeCoordinationAttachments(this.database, MESSAGE_TABLE);
+    migrateCoordinationDeliveryMode(this.database, MESSAGE_TABLE);
     this.assertTableColumns(METADATA_TABLE, ["key", "value"]);
     this.assertTableColumns(SESSION_TABLE, [
       "task_id",
@@ -537,6 +477,8 @@ export class TaskCoordinationStoreCore {
       "acknowledged_at",
       "replied_at",
       "cancelled_at",
+      "delivery_mode",
+      "recipient_address_mode",
     ]);
     this.assertTableColumns(BROADCAST_TABLE, [
       "sender_task_id",
@@ -604,6 +546,23 @@ export class TaskCoordinationStoreCore {
     }
   }
 
+  /** One read snapshot for identities, counters and messages; safe inside a caller transaction. */
+  protected readSnapshot<T>(operation: () => T): T {
+    const savepoint = "task_coordination_read";
+    this.database.exec("SAVEPOINT " + savepoint);
+    try {
+      const result = operation();
+      this.database.exec("RELEASE SAVEPOINT " + savepoint);
+      return result;
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK TO SAVEPOINT " + savepoint);
+        this.database.exec("RELEASE SAVEPOINT " + savepoint);
+      } catch { /* Preserve the original read failure. */ }
+      throw error;
+    }
+  }
+
   protected task(taskId: string): TaskIdentityRow {
     const row = this.database
       .prepare(
@@ -616,6 +575,7 @@ export class TaskCoordinationStoreCore {
           t.title,
           t.status,
           t.source,
+          t.archived_at,
           t.agent_id,
           t.agent_name,
           t.principal_id,
@@ -779,7 +739,7 @@ export class TaskCoordinationStoreCore {
         )
         .run(timestamp, task.id, normalizedSession);
     }
-    if (transportSessionId === null || transportSessionId === undefined) return;
+    if (task.archived_at != null || transportSessionId === null || transportSessionId === undefined) return;
     this.sessionLeases.touchTask({
       taskId: task.id,
       sessionId: taskSessionId(
@@ -886,6 +846,7 @@ export class TaskCoordinationStoreCore {
       recipientSequence: row.recipient_sequence,
       senderSequence: row.sender_sequence,
       kind: row.kind,
+      deliveryMode: row.delivery_mode,
       sender: {
         taskId: row.sender_task_id,
         taskTitle: row.sender_task_title,
@@ -894,6 +855,7 @@ export class TaskCoordinationStoreCore {
         agentName: row.sender_agent_name,
       },
       recipient: {
+        addressMode: row.recipient_address_mode,
         taskId: row.recipient_task_id,
         taskTitle: row.recipient_task_title,
         taskStatus: row.recipient_task_status,
@@ -906,6 +868,7 @@ export class TaskCoordinationStoreCore {
         principalCurrent: ownership.principalCurrent,
       },
       content: row.content,
+      ...coordinationAttachmentSnapshot(this.database, row.id, row.sender_task_id),
       correlationId: row.correlation_id,
       replyToMessageId: row.reply_to_message_id,
       requiresAcknowledgement: row.requires_acknowledgement === 1,
@@ -917,7 +880,8 @@ export class TaskCoordinationStoreCore {
       repliedAt: row.replied_at,
       cancelledAt: row.cancelled_at,
       expiredAt,
-      deliveryState: deliveryState(row, ownership.principalCurrent, now),
+      deliveryState: deliveryState(row, row.recipient_address_mode === "agent"
+        ? ownership.ownershipCurrent : ownership.principalCurrent, now),
     };
   }
 
@@ -1008,7 +972,9 @@ export class TaskCoordinationStoreCore {
   ): SendTaskCoordinationMessageResult {
     this.assertSameProject(sender, recipient);
     const body = normalizeMessageBody(input);
-    const { kind, content, requiresAcknowledgement, expiresAt } = body;
+    const { kind, content, requiresAcknowledgement, expiresAt, deliveryMode = "pull" } = body;
+    const expectedRecipientAgentId = input.expectedRecipientAgentId === undefined ? undefined
+      : requiredIdentifier(input.expectedRecipientAgentId, "Expected recipient Agent ID");
     const idempotencyKey = requiredIdentifier(
       input.idempotencyKey,
       "Coordination idempotency key",
@@ -1042,6 +1008,7 @@ export class TaskCoordinationStoreCore {
       recipient.id,
       body,
       input.replyToMessageId,
+      expectedRecipientAgentId,
     );
     const existing = this.database
       .prepare(
@@ -1066,6 +1033,18 @@ export class TaskCoordinationStoreCore {
       };
     }
 
+    if (sender.archived_at != null || recipient.archived_at != null) {
+      denied("Restore archived Tasks explicitly before sending new coordination.");
+    }
+    const attachments = resolveCoordinationAttachments(body.attachmentIds ?? [], sender, recipient,
+      principalId, this.resolveAttachments);
+    if (expectedRecipientAgentId !== undefined) {
+      // BEGIN IMMEDIATE holds the writer lock through comparison and insertion.
+      const current = this.task(recipient.id);
+      if (current.agent_id !== expectedRecipientAgentId || current.principal_id !== recipient.principal_id) {
+        conflict("Coordination recipient changed; refresh the target Agent before sending a new request.");
+      }
+    }
     this.assertCapacity([recipient.id], timestamp);
     const recipientSequence = this.allocateSequence(recipient.id, "inbox");
     const senderSequence = this.allocateSequence(sender.id, "outbox");
@@ -1083,10 +1062,10 @@ export class TaskCoordinationStoreCore {
           content, correlation_id, reply_to_message_id,
           requires_acknowledgement, request_hash, idempotency_key,
           created_at, expires_at, delivered_at, read_at,
-          acknowledged_at, replied_at, cancelled_at
+          acknowledged_at, replied_at, cancelled_at, delivery_mode, recipient_address_mode
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL
+          NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?
         )
       `,
       )
@@ -1115,7 +1094,10 @@ export class TaskCoordinationStoreCore {
         idempotencyKey,
         timestamp,
         expiresAt,
+        deliveryMode,
+        expectedRecipientAgentId === undefined ? "task" : "agent",
       );
+    persistCoordinationAttachments(this.database, messageId, attachments);
     return {
       schemaVersion: "scr.task-coordination-send/v2",
       created: true,

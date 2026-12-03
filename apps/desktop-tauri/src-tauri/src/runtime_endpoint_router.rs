@@ -39,6 +39,10 @@ impl RuntimeHostEndpoint {
         self.supervisor.approval_resolve(request_id, decision)
     }
 
+    pub(crate) fn retire_for_restart(&self) -> Result<(), String> {
+        self.supervisor.retire_for_restart()
+    }
+
     pub(crate) fn shutdown(&self) -> Result<(), String> {
         self.supervisor.shutdown()
     }
@@ -101,6 +105,10 @@ impl RuntimeEndpointRouter<RuntimeHostEndpoint> {
 
     pub(crate) fn approval_resolve(&self, request_id: &str, decision: &str) -> Result<(), String> {
         self.inner.approval_resolve(request_id, decision)
+    }
+
+    pub(crate) fn retire_for_restart(&self) -> Result<(), String> {
+        self.inner.retire_for_restart()
     }
 
     pub(crate) fn shutdown(&self) -> Result<(), String> {

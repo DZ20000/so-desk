@@ -41,21 +41,41 @@ describe("Runtime rolling status shell integration", () => {
     );
   });
 
-  it("keeps desktop and preflight control calls on the same endpoint router", () => {
-    const rust = source("apps", "desktop-tauri", "src-tauri", "src", "lib.rs");
-    const commands = ["control_call", "renderer_preflight_control_call"];
-
-    for (const command of commands) {
-      const match = new RegExp(
-        `async fn ${command}\\([\\s\\S]*?\\n\\}`,
-        "u",
-      ).exec(rust);
-      expect(match?.[0]).toContain(
-        "State<'_, RuntimeEndpointRouter<RuntimeHostEndpoint>>",
-      );
-      expect(match?.[0]).toContain("runtime_router.inner().clone()");
-      expect(match?.[0]).not.toContain("State<'_, RuntimeHost>");
+  it("keeps workbench, Task-window and preflight calls on the same endpoint router", () => {
+    const shell = source("apps", "desktop-tauri", "src-tauri", "src", "lib.rs");
+    const taskWindows = source("apps", "desktop-tauri", "src-tauri", "src", "task_windows.rs");
+    const registered = shell.match(/\.invoke_handler\(tauri::generate_handler!\[(?<body>[\s\S]*?)\]\)/u)?.groups?.body;
+    for (const command of ["task_windows::control_call", "task_windows::task_window_control_call", "renderer_preflight_control_call"]) {
+      expect(registered).toContain(command + ",");
     }
+    const functionSource = (module: string, name: string): string => {
+      const match = new RegExp(`^(?:pub\\s+)?(?:async\\s+)?fn ${name}\\([\\s\\S]*?^\\}`, "mu").exec(module);
+      expect(match, name).not.toBeNull();
+      return match![0];
+    };
+    const control = functionSource(taskWindows, "control_call");
+    const taskControl = functionSource(taskWindows, "task_window_control_call");
+    const preflight = functionSource(shell, "renderer_preflight_control_call");
+    for (const [body, state, cloned] of [
+      [control, "router", "router"], [taskControl, "router", "router"],
+      [preflight, "runtime_router", "supervisor"],
+    ] as const) {
+      expect(body).toContain(state + ": State<'_, RuntimeEndpointRouter<RuntimeHostEndpoint>>");
+      expect(body).toContain(`let ${cloned} = ${state}.inner().clone();`);
+      expect(body).not.toContain("State<'_, RuntimeHost>");
+    }
+    expect(control).toContain('if window.label() != "main" { return Err(');
+    expect(control).toContain("window.state::<TaskWindows>().context(&window)?;");
+    expect(control).toContain("move || call_with_sender(&window, &router, &method, params)");
+    expect(taskControl).toContain("let entry = state.bound(&window)?;");
+    expect(taskControl).toContain("task_window_policy::control_scope(&method, &params, &entry.task_id)?");
+    expect(taskControl).toContain("call_with_sender(&window, &router, &method, params)?");
+    const sender = functionSource(taskWindows, "call_with_sender");
+    expect(sender).toContain("router: &RuntimeEndpointRouter<RuntimeHostEndpoint>");
+    expect(sender).toContain("router.call(method, params)");
+    expect(preflight).toContain("renderer_updates.assert_active_preflight_window(window.label())?;");
+    expect(preflight).toContain("!renderer_preflight_control_allowed(&method, &params)");
+    expect(preflight).toContain("move || supervisor.call(&method, params)");
   });
 
   it("exposes a read-only renderer bridge and disabled Electron fallback", () => {
@@ -90,31 +110,5 @@ describe("Runtime rolling status shell integration", () => {
     expect(rollingContract).not.toContain("readonly fencingToken:");
   });
 
-  it("surfaces authoritative host, generation, fence digest, and disabled reason in Diagnostics", () => {
-    const settings = source(
-      "apps",
-      "desktop",
-      "src",
-      "renderer",
-      "view-settings.ts",
-    );
-    const renderer = source("apps", "desktop", "src", "renderer", "main.ts");
-
-    for (const id of [
-      "runtime-rolling-meta",
-      "runtime-rolling-active",
-      "runtime-rolling-generation",
-      "runtime-rolling-fence",
-      "runtime-rolling-detail",
-      "runtime-rolling-refresh",
-    ]) {
-      expect(settings).toContain(`id="${id}"`);
-    }
-    expect(renderer).toContain("function renderRuntimeRollingStatus(");
-    expect(renderer).toContain("refreshRuntimeRollingStatus()");
-    expect(renderer).toContain(
-      'requiredElement<HTMLButtonElement>("#runtime-rolling-refresh")',
-    );
-    expect(renderer).toContain("status.disabledReason");
-  });
+  // Actual diagnostic rendering and explicit refresh are covered by the V2 RuntimeUpdates component test.
 });

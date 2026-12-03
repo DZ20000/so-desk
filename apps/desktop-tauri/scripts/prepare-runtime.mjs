@@ -3,6 +3,10 @@ import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { prepareRendererTrust } from "./prepare-renderer-trust.mjs";
+
+import { MAINTENANCE_RESOURCES, assertMaintenanceOwnerSource } from "./maintenance-resources.mjs";
+
 if (process.platform !== "win32" || process.release.name !== "node") {
   throw new Error("Tauri runtime staging currently supports Windows Node builds only.");
 }
@@ -36,6 +40,13 @@ await requireFile(runtimeHost, "Runtime Host bundle");
 await requireFile(nativeAgent, "Native agent");
 await requireFile(guardianSource, "Host Guardian script");
 await requireFile(watchdogSource, "Shell watchdog script");
+await Promise.all(MAINTENANCE_RESOURCES.map((resource) =>
+  requireFile(resolve(workspaceRoot, resource.source), "Maintenance " + resource.key),
+));
+assertMaintenanceOwnerSource(
+  await readFile(resolve(workspaceRoot, "packages/control-plane/src/maintenance-owner.ts"), "utf8"),
+  await readFile(resolve(projectRoot, "maintenance-owner.mjs")),
+);
 
 await rm(stagingRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
 await mkdir(nodeDirectory, { recursive: true });
@@ -43,7 +54,18 @@ await Promise.all([
   copyFile(process.execPath, stagedNode),
   copyFile(guardianSource, stagedGuardian),
   copyFile(watchdogSource, stagedWatchdog),
+  ...MAINTENANCE_RESOURCES.map((resource) => copyFile(
+    resolve(workspaceRoot, resource.source), resolve(stagingRoot, resource.path),
+  )),
 ]);
+
+const rendererTrustSource = process.env.SCR_RENDERER_TRUSTED_KEYS_PATH ?? null;
+await prepareRendererTrust({
+  source: rendererTrustSource,
+  output: resolve(stagingRoot, "renderer-trusted-keys.json"),
+  requireEnabled: rendererTrustSource !== null,
+  allowDisabled: rendererTrustSource === null,
+});
 
 const manifest = {
   schemaVersion: "scr.runtime-resources/v1",
@@ -72,6 +94,11 @@ const manifest = {
     sha256: await sha256(nativeAgent),
   },
   tunnelClientBundled: false,
+  maintenance: Object.fromEntries(await Promise.all(MAINTENANCE_RESOURCES.map(async (resource) => [
+    resource.key, { path: resource.path, sha256: await sha256(resolve(stagingRoot, resource.path)),
+      ...(resource.key === "worker" ? { retirementProtocol: "scr.native-maintenance-retirement/v1" } : {}),
+    },
+  ]))),
 };
 
 await writeFile(

@@ -1,3 +1,4 @@
+import { assertTaskUnarchived } from "./task-organization.js";
 import type { DesktopTaskSummary } from "@sovereign/control-plane-contract";
 import { RuntimeError } from "@sovereign/runtime-core";
 
@@ -36,5 +37,6 @@ export function requireCurrentTaskAgent(
       403,
     );
   }
+  assertTaskUnarchived(task);
   return task.agent.name;
 }

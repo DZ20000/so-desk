@@ -14,6 +14,8 @@ use std::{
 
 #[path = "runtime_managed_preflight.rs"]
 mod runtime_managed_preflight;
+#[path = "runtime_tool_definitions_update.rs"]
+mod runtime_tool_definitions_update;
 
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -77,6 +79,8 @@ struct RuntimeCandidateManifest {
     created_at_unix_ms: u64,
     minimum_shell_version: String,
     runtime_protocol_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_activation_scope")]
+    activation_scope: Option<String>,
     component: RuntimeCandidateComponent,
 }
 
@@ -89,6 +93,10 @@ struct RuntimeCandidateEnvelope {
     manifest_sha256: String,
     manifest: RuntimeCandidateManifest,
     signature: String,
+}
+
+fn deserialize_activation_scope<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -133,6 +141,10 @@ struct RuntimeCandidateState {
     schema_version: String,
     highest_release_sequence: u64,
     active_release_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_tool_definitions_release_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_tool_definitions_release_id: Option<String>,
     installed: Vec<InstalledRuntimeCandidate>,
     last_failure: Option<String>,
 }
@@ -143,6 +155,8 @@ impl Default for RuntimeCandidateState {
             schema_version: UPDATE_STATE_SCHEMA_VERSION.into(),
             highest_release_sequence: 0,
             active_release_id: None,
+            selected_tool_definitions_release_id: None,
+            previous_tool_definitions_release_id: None,
             installed: Vec::new(),
             last_failure: None,
         }
@@ -158,6 +172,7 @@ pub(crate) struct RuntimeCandidateUpdateStatus {
     trusted_key_count: usize,
     highest_release_sequence: u64,
     active_release_id: Option<String>,
+    selected_tool_definitions_release_id: Option<String>,
     installed_release_ids: Vec<String>,
     inbox_release_ids: Vec<String>,
     last_failure: Option<String>,
@@ -184,6 +199,12 @@ pub(crate) struct RuntimeCandidateActivationReceipt {
     release_sequence: u64,
     outcome: &'static str,
     activated_at_unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activation_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifetime: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_replaced: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -192,9 +213,11 @@ pub(crate) struct VerifiedRuntimeCandidate {
     release_sequence: u64,
     slot_root: PathBuf,
     runtime_script_sha256: String,
+    tool_definitions_only: bool,
 }
 
 impl VerifiedRuntimeCandidate {
+    pub(crate) fn tool_definitions_only(&self) -> bool { self.tool_definitions_only }
     pub(crate) fn release_id(&self) -> &str {
         &self.release_id
     }
@@ -645,6 +668,9 @@ fn validate_manifest(
     if manifest.runtime_protocol_version != runtime_protocol_version {
         return Err("Runtime candidate control protocol is incompatible.".into());
     }
+    if manifest.activation_scope.as_deref().is_some_and(|scope| scope != "tool-definitions") {
+        return Err("Runtime candidate activation scope is unsupported.".into());
+    }
     if manifest.component.path != RUNTIME_HOST_FILE
         || manifest.component.size == 0
         || manifest.component.size > MAX_RUNTIME_HOST_BYTES
@@ -766,6 +792,11 @@ fn validate_state(state: RuntimeCandidateState) -> Result<RuntimeCandidateState,
         .is_some_and(|active| !release_ids.contains(active))
     {
         return Err("Runtime candidate active release is not installed.".into());
+    }
+    for selected in [&state.selected_tool_definitions_release_id, &state.previous_tool_definitions_release_id] {
+        if selected.as_ref().is_some_and(|id| !release_ids.contains(id)) {
+            return Err("Selected tool-definition release is not installed.".into());
+        }
     }
     Ok(state)
 }
@@ -1112,11 +1143,7 @@ impl RuntimeCandidateUpdateManager {
     pub(crate) fn new(app: &AppHandle) -> Result<Self, String> {
         let root = match env::var_os("SCR_RUNTIME_CANDIDATE_UPDATE_ROOT") {
             Some(value) => PathBuf::from(value),
-            None => app
-                .path()
-                .app_data_dir()
-                .map_err(|error| format!("Could not resolve app data directory: {error}"))?
-                .join("runtime-updates"),
+            None => crate::user_profile::path(app).join("runtime-updates"),
         };
         let trusted_keys_path = match env::var_os("SCR_RUNTIME_CANDIDATE_TRUSTED_KEYS_PATH") {
             Some(value) => PathBuf::from(value),
@@ -1257,6 +1284,7 @@ impl RuntimeCandidateUpdateManager {
             trusted_key_count: self.inner.trusted_keys.len(),
             highest_release_sequence: state.highest_release_sequence,
             active_release_id: state.active_release_id,
+            selected_tool_definitions_release_id: state.selected_tool_definitions_release_id,
             installed_release_ids,
             inbox_release_ids: list_release_directories(&self.inner.inbox_root),
             last_failure: state.last_failure,
@@ -1398,6 +1426,7 @@ impl RuntimeCandidateUpdateManager {
             release_sequence: installed.release_sequence,
             slot_root: self.inner.slots_root.join(release_id),
             runtime_script_sha256: installed.runtime_host_sha256.clone(),
+            tool_definitions_only: snapshot.target_slot.as_ref().is_some_and(|candidate| candidate.envelope.manifest.activation_scope.as_deref() == Some("tool-definitions")),
         })
     }
 
@@ -1679,6 +1708,8 @@ impl RuntimeCandidateUpdateManager {
         }
         let previous = state.clone();
         state.active_release_id = Some(verified.release_id().into());
+        state.selected_tool_definitions_release_id = None;
+        state.previous_tool_definitions_release_id = None;
         state.last_failure = None;
         if let Err(error) = write_state(&self.inner.state_path, &state) {
             *state = previous;
@@ -1691,6 +1722,9 @@ impl RuntimeCandidateUpdateManager {
             release_sequence: verified.release_sequence(),
             outcome: "activated",
             activated_at_unix_ms,
+            activation_scope: None,
+            lifetime: None,
+            runtime_replaced: None,
         })
     }
 

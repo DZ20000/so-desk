@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sovereign Code Runtime",
-  "version": "0.1.7",
+  "version": "0.1.18",
   "identifier": "com.sovereign.runtime",
   "build": {
     "beforeDevCommand": "pnpm prepare:runtime && pnpm dev:web",
     "devUrl": "http://127.0.0.1:1430",
-    "beforeBuildCommand": "pnpm prepare:runtime && pnpm build:web",
+    "beforeBuildCommand": "pnpm prepare:runtime && pnpm --dir ../.. run test:native:prepared && pnpm build:web",
     "frontendDist": "../dist"
   },
   "app": {
@@ -19,6 +19,8 @@
         "minWidth": 1040,
         "minHeight": 680,
         "resizable": true,
+        "decorations": false,
+        "transparent": true,
         "fullscreen": false,
         "zoomHotkeysEnabled": false
       }
@@ -49,7 +51,12 @@
       "../runtime-resources/shell-watchdog.mjs": "shell-watchdog.mjs",
       "../runtime-resources/runtime-manifest.json": "runtime-manifest.json",
       "../../runtime-host/dist/bundle/runtime-host.cjs": "runtime-host.cjs",
-      "../../desktop/native/bin/SovereignNativeAgent.exe": "native/bin/SovereignNativeAgent.exe"
+      "../../desktop/native/bin/SovereignNativeAgent.exe": "native/bin/SovereignNativeAgent.exe",
+      "../runtime-resources/upgrade-host.cjs": "upgrade-host.cjs",
+      "../runtime-resources/upgrade-worker.cjs": "upgrade-worker.cjs",
+      "../runtime-resources/maintenance-task-action.ps1": "maintenance-task-action.ps1",
+      "../runtime-resources/maintenance-task-launcher.cs": "maintenance-task-launcher.cs",
+      "../runtime-resources/maintenance-owner.mjs": "maintenance-owner.mjs"
     },
     "windows": {
       "nsis": {

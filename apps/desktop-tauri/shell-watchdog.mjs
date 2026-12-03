@@ -12,9 +12,27 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+
+const maintenanceModulePath = new URL("./maintenance-owner.mjs", import.meta.url);
+const maintenanceModuleBefore = await lstat(maintenanceModulePath);
+if (!maintenanceModuleBefore.isFile() || maintenanceModuleBefore.isSymbolicLink() || maintenanceModuleBefore.nlink !== 1 || maintenanceModuleBefore.size !== 5719) throw new Error("MAINTENANCE_OWNER_INTEGRITY_FAILED");
+const maintenanceModuleFile = await open(maintenanceModulePath, "r");
+let maintenanceModuleBytes;
+try {
+  const opened = await maintenanceModuleFile.stat();
+  if (opened.ino !== maintenanceModuleBefore.ino || opened.dev !== maintenanceModuleBefore.dev || opened.nlink !== 1 || opened.size !== 5719) throw new Error("MAINTENANCE_OWNER_INTEGRITY_FAILED");
+  const buffer = Buffer.alloc(5720);
+  const { bytesRead } = await maintenanceModuleFile.read(buffer, 0, buffer.length, 0);
+  maintenanceModuleBytes = buffer.subarray(0, bytesRead);
+  if (bytesRead !== 5719 || createHash("sha256").update(maintenanceModuleBytes).digest("hex") !== "e5879159b3838c53fb7cc6c90e85d00ed993f0ed5164027bbee60a319052e827") throw new Error("MAINTENANCE_OWNER_INTEGRITY_FAILED");
+} finally { await maintenanceModuleFile.close(); }
+// Import the verified bytes, not the pathname, so a subsequent path replacement
+// cannot execute a different helper between verification and module loading.
+const { maintenanceExternalTrafficAllowed, readMaintenanceOwner } = await import("data:text/javascript;base64," + maintenanceModuleBytes.toString("base64"));
 
 const SYSTEM32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
 const MAX_CONTROL_BYTES = 64 * 1024;
@@ -151,12 +169,23 @@ async function findAbandonedControls(guardianRoot, imageName, runTasklist) {
   return abandoned;
 }
 
+async function maintenanceHold(guardianRoot, reportPath) {
+  const state = await readMaintenanceOwner(dirname(guardianRoot));
+  if (maintenanceExternalTrafficAllowed(state)) return null;
+  return writeReport(reportPath, { outcome: "maintenance-held", clearedControls: 0,
+    reason: state.kind === "invalid" ? state.reason : "upgrade-owns-recovery",
+    transactionId: state.kind === "held" ? state.owner.transactionId : null });
+}
+
 export async function run(argv, probes = systemProbes) {
   const values = parseArguments(argv);
   const shellPath = required(values, "--shell");
   const guardianRoot = required(values, "--guardian-state");
   const reportPath = required(values, "--report");
   const imageName = shellPath.split(/[\\/]/u).pop() ?? "";
+
+  const held = await maintenanceHold(guardianRoot, reportPath);
+  if (held !== null) return held;
 
   const abandoned = await findAbandonedControls(guardianRoot, imageName, probes.byProcessId);
   const clearAbandoned = () =>
@@ -174,6 +203,8 @@ export async function run(argv, probes = systemProbes) {
 
   // --autostart starts hidden, and the single-instance handler makes it a no-op
   // if the shell came back on its own between the check and this launch.
+  const heldBeforeLaunch = await maintenanceHold(guardianRoot, reportPath);
+  if (heldBeforeLaunch !== null) return heldBeforeLaunch;
   let restartedProcessId;
   try {
     restartedProcessId = await probes.launch(shellPath);

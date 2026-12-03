@@ -12,13 +12,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 
-use crate::runtime_host::{RuntimeHost, RuntimeHostCandidate};
+use crate::runtime_host::{generate_session_secret, RuntimeHost, RuntimeHostCandidate};
+
+#[path = "runtime_host_retirement.rs"]
+mod retirement;
+use retirement::{prepare_retirement, retire_resource_owner, prepare_maintenance_retirement, recover_maintenance_retirement};
 
 const CUTOVER_RECEIPT_SCHEMA_VERSION: &str = "scr.runtime-host-owner-cutover/v1";
-const RESTART_REQUIRED_PREFIX: &str = "RUNTIME_HOST_RESTART_REQUIRED:";
+const RECOVERY_PENDING_PREFIX: &str = "RUNTIME_HOST_RECOVERY_PENDING:";
 
-pub(crate) fn cutover_requires_restart(error: &str) -> bool {
-    error.starts_with(RESTART_REQUIRED_PREFIX)
+pub(crate) fn cutover_recovery_pending(error: &str) -> bool {
+    error.starts_with(RECOVERY_PENDING_PREFIX)
 }
 const IDENTIFIER_PATTERN: fn(u8, usize) -> bool = |byte, index| {
     (index == 0 && byte.is_ascii_alphanumeric())
@@ -87,10 +91,18 @@ pub(crate) struct RuntimeHostSupervisor {
     inner: Arc<RuntimeHostSupervisorInner>,
 }
 
+#[derive(Clone)]
+struct PendingMaintenanceRetirement {
+    params: Value,
+    shutdown_requested: bool,
+}
+
 struct RuntimeHostSupervisorInner {
     app: AppHandle,
     active: Mutex<RuntimeHost>,
     transition: Mutex<()>,
+    retained: Mutex<Vec<RuntimeHost>>,
+    maintenance_pending: Mutex<Option<PendingMaintenanceRetirement>>,
     rolling_enabled: AtomicBool,
     generation: AtomicU64,
     fencing_token_sha256: Mutex<Option<String>>,
@@ -101,6 +113,7 @@ trait RuntimeCutoverProcess {
     fn release_id(&self) -> String;
     fn call(&self, method: &str, params: Value) -> Result<Value, String>;
     fn shutdown(&self) -> Result<(), String>;
+    fn retire(&self) -> Result<(), String>;
 }
 
 impl RuntimeCutoverProcess for RuntimeHost {
@@ -118,6 +131,10 @@ impl RuntimeCutoverProcess for RuntimeHost {
 
     fn shutdown(&self) -> Result<(), String> {
         self.shutdown()
+    }
+
+    fn retire(&self) -> Result<(), String> {
+        self.retire_after_drain()
     }
 }
 
@@ -212,6 +229,9 @@ fn verify_status<P: RuntimeCutoverProcess>(
     expected_promoted: bool,
 ) -> Result<(), String> {
     let label = "Runtime cutover status";
+    if status.get("resourceDrain").and_then(Value::as_str) != Some("scr.runtime-resource-drain/v1") {
+        return Err("Runtime Host does not provide resource-safe drain; a verified legacy migration is required.".into());
+    }
     if string_field(status, "instanceId", label)? != process.instance_id() {
         return Err("Runtime cutover status reported the wrong instance ID.".into());
     }
@@ -240,7 +260,12 @@ fn restore_previous_authority<P: RuntimeCutoverProcess>(
 ) -> bool {
     let mut restored = true;
     phases.push("stop-candidate".into());
-    let candidate_shutdown_confirmed = match candidate.shutdown() {
+    let candidate_stop = if candidate_authority_attempted {
+        generate_session_secret().and_then(|token| retire_resource_owner(candidate, &token))
+    } else {
+        candidate.shutdown()
+    };
+    let candidate_shutdown_confirmed = match candidate_stop {
         Ok(()) => true,
         Err(error) => {
             cleanup_failures.push(format!("stop-candidate: {}", bounded_error(error)));
@@ -331,9 +356,8 @@ where
             .clone()
             .unwrap_or_else(|| "Runtime Host cutover did not commit.".into());
         if execution.outcome == "failed" {
-            let _ = active.shutdown();
             return Err(format!(
-                "{RESTART_REQUIRED_PREFIX} Runtime Host cutover recovery was not confirmed: {reason}"
+                "{RECOVERY_PENDING_PREFIX} Runtime Host cutover recovery was not confirmed; owners were kept alive: {reason}"
             ));
         }
         return Err(format!(
@@ -361,9 +385,8 @@ where
                     "Runtime candidate durable activation commit failed after canary; previous Runtime Host authority was restored: {error}"
                 ))
             } else {
-                let _ = active.shutdown();
                 Err(format!(
-                    "{RESTART_REQUIRED_PREFIX} Runtime candidate durable activation commit failed and previous Runtime Host authority could not be restored: {error}"
+                    "{RECOVERY_PENDING_PREFIX} Runtime candidate durable activation commit failed; owners were kept alive for recovery: {error}"
                 ))
             }
         }
@@ -393,56 +416,13 @@ fn execute_cutover<P: RuntimeCutoverProcess>(
         let candidate_status = candidate.call("cutover.status", json!({}))?;
         verify_status(candidate, &candidate_status, "candidate", false)?;
 
-        phases.push("quiesce-active".into());
         quiesce_attempted = true;
-        let quiesced = active.call("cutover.quiesce", json!({}))?;
-        let control = u64_field(&quiesced, "controlGeneration", "Runtime quiesce status")?;
-        let gateway = optional_gateway_generation(&quiesced, "Runtime quiesce status")?;
-        control_generation = Some(control);
-        gateway_generation = gateway;
-
-        phases.push("drain-active".into());
-        let drained = active.call(
-            "cutover.drain",
-            json!({
-                "controlGeneration": control,
-                "gatewayGeneration": gateway,
-                "timeoutMs": 30_000
-            }),
-        )?;
-        if !bool_field(&drained, "drained", "Runtime drain report")?
-            || bool_field(&drained, "timedOut", "Runtime drain report")?
-            || bool_field(&drained, "interrupted", "Runtime drain report")?
-            || u64_field(&drained, "unknownOutcomeCount", "Runtime drain report")? != 0
-            || u64_field(
-                &drained,
-                "activeControlRequestCount",
-                "Runtime drain report",
-            )? != 0
-            || u64_field(
-                &drained,
-                "activeGatewayRequestCount",
-                "Runtime drain report",
-            )? != 0
-        {
-            return Err("Runtime Host did not reach an evidence-backed idle point.".into());
-        }
-
-        phases.push("checkpoint-active".into());
-        let checkpoint = active.call(
-            "cutover.checkpoint",
-            json!({
-                "controlGeneration": control,
-                "gatewayGeneration": gateway,
-                "fencingToken": fencing_token
-            }),
-        )?;
-        let checkpoint = string_field(&checkpoint, "checkpointId", "Runtime cutover checkpoint")?;
-        let route_desired = bool_field(
-            &active.call("cutover.status", json!({}))?,
-            "externalRouteDesired",
-            "Runtime cutover status",
-        )?;
+        let prepared = prepare_retirement(active, &active_status, fencing_token, &mut phases,
+            &mut control_generation, &mut gateway_generation)?;
+        let control = control_generation.ok_or("Runtime control generation is unavailable.")?;
+        let gateway = gateway_generation;
+        let checkpoint = prepared.checkpoint_id;
+        let route_desired = prepared.external_route_desired;
         checkpoint_id = Some(checkpoint.clone());
         external_route_desired = Some(route_desired);
 
@@ -537,6 +517,8 @@ impl RuntimeHostSupervisor {
                 app,
                 active: Mutex::new(active),
                 transition: Mutex::new(()),
+                retained: Mutex::new(Vec::new()),
+                maintenance_pending: Mutex::new(None),
                 rolling_enabled: AtomicBool::new(false),
                 generation: AtomicU64::new(1),
                 fencing_token_sha256: Mutex::new(None),
@@ -571,7 +553,7 @@ impl RuntimeHostSupervisor {
     pub(crate) fn rolling_status(&self) -> RuntimeHostRollingStatus {
         let active = self.active();
         let enabled = self.inner.rolling_enabled.load(Ordering::SeqCst);
-        let busy = self.inner.transition.try_lock().is_err();
+        let busy = self.inner.transition.try_lock().is_err() || self.require_settled_retirements().is_err();
         let fencing_token_sha256 = self
             .inner
             .fencing_token_sha256
@@ -596,7 +578,108 @@ impl RuntimeHostSupervisor {
     }
 
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        if method == "maintenance.retire" { return self.retire_for_maintenance(params); }
+        if method == "maintenance.worker" || method == "tool-definitions.update" || method == "shutdown"
+            || (method.starts_with("cutover.") && method != "cutover.status") {
+            return Err("Runtime lifecycle mutation requires its native owner transition.".into());
+        }
         self.active().call(method, params)
+    }
+
+    fn retain_on_error<T>(&self, host: &RuntimeHost, result: Result<T, String>) -> Result<T, String> {
+        if result.is_err() && !host.has_exited().unwrap_or(false) {
+            let mut retained = self.inner.retained.lock().unwrap_or_else(|p| p.into_inner());
+            if !retained.iter().any(|item| item.instance_id() == host.instance_id()) {
+                retained.push(host.clone());
+            }
+        }
+        result
+    }
+
+    fn require_settled_retirements(&self) -> Result<(), String> {
+        if self.inner.maintenance_pending.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return Err("A native maintenance retirement is still pending.".into());
+        }
+        let mut retained = self.inner.retained.lock().unwrap_or_else(|p| p.into_inner());
+        retained.retain(|host| !host.has_exited().unwrap_or(false));
+        if retained.is_empty() { Ok(()) }
+        else { Err("A previous Runtime owner is still retained; resolve its retirement before another update.".into()) }
+    }
+
+    pub(crate) fn recovery_pending(&self) -> bool {
+        self.inner.maintenance_pending.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+            || self.require_settled_retirements().is_err()
+    }
+
+    fn retire_for_maintenance(&self, params: Value) -> Result<Value, String> {
+        let _transition = self.inner.transition.try_lock()
+            .map_err(|_| "Another Runtime Host transition is already active.".to_string())?;
+        let active = self.active();
+        let pending = self.inner.maintenance_pending.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(previous) = pending {
+            if previous.params != params { return Err("Another maintenance retirement remains pending.".into()); }
+            if active.has_exited()? {
+                return Ok(json!({ "retired": true, "transactionId": params.get("transactionId"), "processId": active.process_id() }));
+            }
+            if previous.shutdown_requested {
+                return Err("The original Runtime owner has not exited; it was kept alive.".into());
+            }
+            if !recover_maintenance_retirement(&active, &params, &generate_session_secret()?)? {
+                *self.inner.maintenance_pending.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                return Ok(json!({ "retired": false, "cancelled": true, "transactionId": params.get("transactionId") }));
+            }
+        } else {
+            self.require_settled_retirements()?;
+            if let Err(error) = prepare_maintenance_retirement(&active, &params, &generate_session_secret()?) {
+                if cutover_recovery_pending(&error) {
+                    *self.inner.maintenance_pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingMaintenanceRetirement { params, shutdown_requested: false });
+                }
+                return Err(error);
+            }
+        }
+        *self.inner.maintenance_pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingMaintenanceRetirement { params: params.clone(), shutdown_requested: true });
+        active.retire_after_drain()?;
+        Ok(json!({ "retired": true, "transactionId": params.get("transactionId"), "processId": active.process_id() }))
+    }
+
+    pub(crate) fn retire_for_restart(&self) -> Result<(), String> {
+        let _transition = self.inner.transition.try_lock()
+            .map_err(|_| "Another Runtime Host transition is already active.".to_string())?;
+        let retained = self.inner.retained.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for host in retained {
+            if !host.has_exited()? { retire_resource_owner(&host, &generate_session_secret()?)?; }
+        }
+        self.require_settled_retirements()?;
+        let active = self.active();
+        if active.has_exited()? { return Ok(()); }
+        retire_resource_owner(&active, &generate_session_secret()?)
+    }
+
+    pub(crate) fn update_verified_tool_definitions(
+        &self, release_id: &str, slot_root: PathBuf, sha256: &str,
+    ) -> Result<Value, String> {
+        let _transition = self.inner.transition.try_lock()
+            .map_err(|_| "Another Runtime Host transition is already active.".to_string())?;
+        self.require_settled_retirements()?;
+        // Reuse the native direct-slot/digest checks, without starting the candidate.
+        let verified = RuntimeHostCandidate::from_verified_slot(release_id, slot_root, sha256)?;
+        let active = self.active();
+        let result = active.call("tool-definitions.update", json!({
+            "slotRoot": verified.slot_root, "sha256": verified.runtime_script_sha256,
+        }))?;
+        if result.get("scope").and_then(Value::as_str) != Some("tool-definitions")
+            || result.get("lifetime").and_then(Value::as_str) != Some("current-owner")
+            || result.get("runtimeReplaced").and_then(Value::as_bool) != Some(false)
+            || result.get("processId").and_then(Value::as_u64) != active.process_id().map(u64::from)
+        {
+            return Err("Tool-definition activation returned an inconsistent owner identity.".into());
+        }
+        Ok(json!({
+            "schemaVersion": "scr.runtime-tool-definitions-activation/v1",
+            "scope": "tool-definitions", "lifetime": "current-owner", "runtimeReplaced": false,
+            "releaseId": release_id, "runtimeScriptSha256": sha256,
+            "ownerInstanceId": active.instance_id(), "processId": active.process_id(),
+        }))
     }
 
     pub(crate) fn approval_current(&self) -> Result<Option<Value>, String> {
@@ -634,6 +717,7 @@ impl RuntimeHostSupervisor {
             .transition
             .try_lock()
             .map_err(|_| "Another Runtime Host cutover is already active.".to_string())?;
+        self.require_settled_retirements()?;
         let started_at_unix_ms = now_unix_ms();
         let active = self.active();
         let candidate_spec =
@@ -658,7 +742,7 @@ impl RuntimeHostSupervisor {
         let candidate_process_id = candidate.process_id();
         let execution = execute_cutover(&active, &candidate, &fencing_token);
         if execution.outcome != "committed" {
-            return commit_after_canary(&active, &candidate, execution, || Ok::<(), String>(()))
+            return self.retain_on_error(&candidate, commit_after_canary(&active, &candidate, execution, || Ok::<(), String>(())))
                 .map(|_| unreachable!());
         }
 
@@ -670,22 +754,22 @@ impl RuntimeHostSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if active_guard.instance_id() != previous_instance_id {
                 drop(active_guard);
-                return commit_after_canary(&active, &candidate, execution, || {
+                return self.retain_on_error(&candidate, commit_after_canary(&active, &candidate, execution, || {
                     Err::<(), String>(
                         "Active Runtime Host changed before durable ownership publication.".into(),
                     )
-                })
+                }))
                 .map(|_| unreachable!());
             }
         }
 
         let current_generation = self.inner.generation.load(Ordering::SeqCst);
         let Some(next_generation) = current_generation.checked_add(1) else {
-            return commit_after_canary(&active, &candidate, execution, || {
+            return self.retain_on_error(&candidate, commit_after_canary(&active, &candidate, execution, || {
                 Err::<(), String>(
                     "Runtime Host rolling generation reached its maximum value.".into(),
                 )
-            })
+            }))
             .map(|_| unreachable!());
         };
 
@@ -707,7 +791,7 @@ impl RuntimeHostSupervisor {
             cleanup_failures: execution.cleanup_failures.clone(),
         };
         let (_execution, committed_value) =
-            commit_after_canary(&active, &candidate, execution, || commit(&receipt))?;
+            self.retain_on_error(&candidate, commit_after_canary(&active, &candidate, execution, || commit(&receipt)))?;
 
         let mut active_guard = self
             .inner
@@ -726,7 +810,7 @@ impl RuntimeHostSupervisor {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sha256_text(&fencing_token));
         drop(active_guard);
-        if let Err(error) = active.shutdown() {
+        if let Err(error) = self.retain_on_error(&active, retire_resource_owner(&active, &fencing_token)) {
             eprintln!(
                 "Previous Runtime Host cleanup failed after durable candidate publication: {}",
                 bounded_error(error)
@@ -737,312 +821,5 @@ impl RuntimeHostSupervisor {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::{
-        commit_after_canary, execute_cutover, RuntimeCutoverProcess, RESTART_REQUIRED_PREFIX,
-    };
-    use serde_json::{json, Value};
-
-    #[derive(Clone)]
-    struct FakeProcess {
-        instance_id: String,
-        release_id: String,
-        role: &'static str,
-        promoted: Arc<Mutex<bool>>,
-        calls: Arc<Mutex<Vec<String>>>,
-        fail_at: Arc<Mutex<Option<String>>>,
-        shutdowns: Arc<Mutex<u32>>,
-        fail_shutdown: Arc<Mutex<bool>>,
-    }
-
-    impl FakeProcess {
-        fn new(instance_id: &str, release_id: &str, role: &'static str) -> Self {
-            Self {
-                instance_id: instance_id.into(),
-                release_id: release_id.into(),
-                role,
-                promoted: Arc::new(Mutex::new(role == "active")),
-                calls: Arc::new(Mutex::new(Vec::new())),
-                fail_at: Arc::new(Mutex::new(None)),
-                shutdowns: Arc::new(Mutex::new(0)),
-                fail_shutdown: Arc::new(Mutex::new(false)),
-            }
-        }
-
-        fn fail_at(&self, method: &str) {
-            *self.fail_at.lock().unwrap() = Some(method.into());
-        }
-
-        fn fail_shutdown(&self) {
-            *self.fail_shutdown.lock().unwrap() = true;
-        }
-    }
-
-    impl RuntimeCutoverProcess for FakeProcess {
-        fn instance_id(&self) -> String {
-            self.instance_id.clone()
-        }
-
-        fn release_id(&self) -> String {
-            self.release_id.clone()
-        }
-
-        fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-            self.calls.lock().unwrap().push(method.into());
-            if self.fail_at.lock().unwrap().as_deref() == Some(method) {
-                return Err(format!("{method} failed"));
-            }
-            match method {
-                "cutover.status" => Ok(json!({
-                    "instanceId": self.instance_id,
-                    "releaseId": self.release_id,
-                    "role": if *self.promoted.lock().unwrap() { "active" } else { self.role },
-                    "promoted": *self.promoted.lock().unwrap(),
-                    "promotedCheckpointId": if *self.promoted.lock().unwrap() {
-                        Value::String("checkpoint-1".into())
-                    } else {
-                        Value::Null
-                    },
-                    "controlQuiesced": false,
-                    "controlGeneration": 1,
-                    "gateway": {
-                        "generation": 1,
-                        "acceptingRequests": true
-                    },
-                    "externalRouteDesired": true,
-                    "trafficDetached": false
-                })),
-                "cutover.quiesce" => Ok(json!({
-                    "controlGeneration": 1,
-                    "gateway": { "generation": 1 }
-                })),
-                "cutover.drain" => Ok(json!({
-                    "drained": true,
-                    "timedOut": false,
-                    "interrupted": false,
-                    "unknownOutcomeCount": 0,
-                    "activeControlRequestCount": 0,
-                    "activeGatewayRequestCount": 0
-                })),
-                "cutover.checkpoint" => Ok(json!({
-                    "checkpointId": "checkpoint-1"
-                })),
-                "cutover.detach" => Ok(json!({
-                    "trafficDetached": true
-                })),
-                "cutover.promote" => {
-                    *self.promoted.lock().unwrap() = true;
-                    Ok(json!({
-                        "instanceId": self.instance_id,
-                        "releaseId": self.release_id,
-                        "role": "active",
-                        "promoted": true,
-                        "promotedCheckpointId": "checkpoint-1"
-                    }))
-                }
-                "cutover.canary" => Ok(json!({
-                    "instanceId": self.instance_id,
-                    "releaseId": self.release_id,
-                    "promoted": true,
-                    "promotedCheckpointId": "checkpoint-1",
-                    "externalRouteDesired": true
-                })),
-                "cutover.resume" => Ok(json!({
-                    "instanceId": self.instance_id,
-                    "releaseId": self.release_id,
-                    "role": "active",
-                    "promoted": true,
-                    "promotedCheckpointId": "checkpoint-1",
-                    "controlQuiesced": false,
-                    "controlGeneration": 2,
-                    "gateway": {
-                        "generation": 2,
-                        "acceptingRequests": true
-                    },
-                    "externalRouteDesired": true,
-                    "trafficDetached": false
-                })),
-                _ => Err(format!("unexpected method {method}: {params}")),
-            }
-        }
-
-        fn shutdown(&self) -> Result<(), String> {
-            *self.shutdowns.lock().unwrap() += 1;
-            if *self.fail_shutdown.lock().unwrap() {
-                Err("shutdown failed".into())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[test]
-    fn commits_only_after_checkpoint_detach_promotion_and_canary() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        assert_eq!(execution.outcome, "committed");
-        assert_eq!(execution.checkpoint_id.as_deref(), Some("checkpoint-1"));
-        assert_eq!(
-            active.calls.lock().unwrap().as_slice(),
-            [
-                "cutover.status",
-                "cutover.quiesce",
-                "cutover.drain",
-                "cutover.checkpoint",
-                "cutover.status",
-                "cutover.detach"
-            ]
-        );
-        assert_eq!(
-            candidate.calls.lock().unwrap().as_slice(),
-            ["cutover.status", "cutover.promote", "cutover.canary"]
-        );
-    }
-
-    #[test]
-    fn candidate_canary_failure_stops_candidate_and_resumes_active() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        candidate.fail_at("cutover.canary");
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        assert_eq!(execution.outcome, "rolled-back");
-        assert!(execution
-            .failure_reason
-            .as_deref()
-            .is_some_and(|value| value.contains("cutover.canary failed")));
-        assert_eq!(*candidate.shutdowns.lock().unwrap(), 1);
-        assert_eq!(
-            active.calls.lock().unwrap().last().map(String::as_str),
-            Some("cutover.resume")
-        );
-    }
-
-    #[test]
-    fn quiesce_uncertain_failure_reloads_generation_and_resumes_active() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        active.fail_at("cutover.quiesce");
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        assert_eq!(execution.outcome, "rolled-back");
-        assert_eq!(
-            active.calls.lock().unwrap().as_slice(),
-            [
-                "cutover.status",
-                "cutover.quiesce",
-                "cutover.status",
-                "cutover.resume"
-            ]
-        );
-    }
-
-    #[test]
-    fn promoted_candidate_shutdown_failure_is_fail_closed() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        candidate.fail_at("cutover.canary");
-        candidate.fail_shutdown();
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        assert_eq!(execution.outcome, "failed");
-        assert!(execution
-            .cleanup_failures
-            .iter()
-            .any(|value| value.contains("stop-candidate")));
-        assert_ne!(
-            active.calls.lock().unwrap().last().map(String::as_str),
-            Some("cutover.resume")
-        );
-        assert!(execution
-            .cleanup_failures
-            .iter()
-            .any(|value| { value.contains("promoted candidate shutdown was not confirmed") }));
-    }
-
-    #[test]
-    fn durable_commit_failure_stops_candidate_and_resumes_previous_authority() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        let error = commit_after_canary(&active, &candidate, execution, || {
-            Err::<(), String>("state publish failed".into())
-        })
-        .unwrap_err();
-
-        assert!(error.contains("previous Runtime Host authority was restored"));
-        assert_eq!(*candidate.shutdowns.lock().unwrap(), 1);
-        assert_eq!(
-            active.calls.lock().unwrap().last().map(String::as_str),
-            Some("cutover.resume")
-        );
-    }
-
-    #[test]
-    fn uncertain_durable_commit_rollback_requires_a_controlled_restart() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        candidate.fail_shutdown();
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        let error = commit_after_canary(&active, &candidate, execution, || {
-            Err::<(), String>("state publish failed".into())
-        })
-        .unwrap_err();
-
-        assert!(error.starts_with(RESTART_REQUIRED_PREFIX));
-        assert_eq!(*active.shutdowns.lock().unwrap(), 1);
-        assert_ne!(
-            active.calls.lock().unwrap().last().map(String::as_str),
-            Some("cutover.resume")
-        );
-    }
-
-    #[test]
-    fn resume_failure_is_reported_as_fail_closed() {
-        let active = FakeProcess::new("active-1", "release-1", "active");
-        let candidate = FakeProcess::new("candidate-2", "release-2", "candidate");
-        candidate.fail_at("cutover.canary");
-        active.fail_at("cutover.resume");
-        let execution = execute_cutover(
-            &active,
-            &candidate,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
-
-        assert_eq!(execution.outcome, "failed");
-        assert!(execution
-            .cleanup_failures
-            .iter()
-            .any(|value| value.contains("resume-active")));
-    }
-}
+#[path = "runtime_host_supervisor_tests.rs"]
+mod tests;

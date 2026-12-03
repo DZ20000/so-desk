@@ -17,6 +17,7 @@ export const TOOL_RESULT_OUTPUT_SCHEMA: NonNullable<Tool["outputSchema"]> = {
     schemaVersion: { const: TOOL_RESULT_SCHEMA_VERSION },
     result: {},
     operatorInbox: {},
+    coordinationInbox: {},
   },
   required: ["schemaVersion", "result"],
 };
@@ -34,6 +35,7 @@ export function serializeResult(value: unknown): string {
 export function structuredToolResult(
   result: unknown,
   operatorInbox?: unknown,
+  coordinationInbox?: unknown,
 ): Record<string, unknown> {
   return {
     schemaVersion: TOOL_RESULT_SCHEMA_VERSION,
@@ -43,6 +45,9 @@ export function structuredToolResult(
       : {
           operatorInbox: JSON.parse(serializeResult(operatorInbox)) as unknown,
         }),
+    ...(coordinationInbox === undefined
+      ? {}
+      : { coordinationInbox: JSON.parse(serializeResult(coordinationInbox)) as unknown }),
   };
 }
 
@@ -50,7 +55,7 @@ export function presentScreenshotResult(
   toolName: string,
   result: unknown,
 ): { readonly result: unknown; readonly images: readonly ImageContent[] } {
-  if (toolName === "files.read_image") {
+  if (toolName === "files.read_image" || toolName === "tasks.attachments.read_image") {
     if (result === null || typeof result !== "object" || Array.isArray(result)
         || !("imageBase64" in result)) {
       throw new RuntimeError("INTERNAL_ERROR", "Image tool did not return image content.", 500);

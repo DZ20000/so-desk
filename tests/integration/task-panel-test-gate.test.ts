@@ -34,11 +34,45 @@ const FIXTURE_PARENT = resolve(
   "sovereign-task-panel-test-gate-tests",
 );
 
-const COORDINATION_PANEL_TESTS = [
+const EXPECTED_TASK_PANEL_TESTS = [
   "apps/desktop-tauri/test/task-coordination-bridge.test.ts",
-  "apps/desktop/test/task-coordination-controller.test.ts",
+  "apps/desktop/test/task-board-model.test.ts",
   "apps/desktop/test/task-coordination-inbox.test.ts",
   "apps/desktop/test/task-coordination-ipc.test.ts",
+  "apps/desktop/test/task-detail-integrity.test.ts",
+  "apps/desktop/test/task-list-item-integrity.test.ts",
+  "apps/desktop/test/task-message-composer.test.ts",
+  "apps/desktop/test/task-run-scope.test.ts",
+  "apps/desktop/test/task-step-integrity.test.ts",
+  "apps/desktop/test/task-workspace-pagination-identity.test.ts",
+  "apps/desktop/test/task-workspace-pagination-window.test.ts",
+  "apps/desktop/test/task-workspace-pagination.test.ts",
+  "apps/desktop/test/task-workspace-project-window.test.ts",
+  "apps/desktop/test/v2/contracts/task-content-security.test.tsx",
+  "apps/desktop/test/v2/overview/page-interactions.test.tsx",
+  "apps/desktop/test/v2/tasks-browser/page-interactions.test.tsx",
+  "apps/desktop/test/v2/tasks-data/coordination-history.test.tsx",
+  "apps/desktop/test/v2/tasks-data/coordination-query.test.tsx",
+  "apps/desktop/test/v2/tasks-data/detail-query.test.tsx",
+  "apps/desktop/test/v2/tasks-data/history-query.test.tsx",
+  "apps/desktop/test/v2/tasks-data/view-continuity.test.tsx",
+  "apps/desktop/test/v2/tasks-data/workspace-query.test.tsx",
+  "apps/desktop/test/v2/tasks-domain/delivery.test.ts",
+  "apps/desktop/test/v2/tasks-domain/send-state.test.ts",
+  "apps/desktop/test/v2/tasks/task-execution-clock.test.tsx",
+  "packages/control-plane/test/task-executions.test.ts",
+  "tests/integration/task-conversation-pagination.test.ts",
+  "tests/integration/task-coordination-operator-inbox.test.ts",
+  "tests/integration/task-coordination-replay.test.ts",
+  "tests/integration/task-hub-static-guards.test.ts"
+] as const;
+
+const COORDINATION_PANEL_TESTS = [
+  "apps/desktop-tauri/test/task-coordination-bridge.test.ts",
+  "apps/desktop/test/task-coordination-inbox.test.ts",
+  "apps/desktop/test/task-coordination-ipc.test.ts",
+  "apps/desktop/test/v2/tasks-data/coordination-history.test.tsx",
+  "apps/desktop/test/v2/tasks-data/coordination-query.test.tsx",
   "tests/integration/task-coordination-operator-inbox.test.ts",
   "tests/integration/task-coordination-replay.test.ts",
   "tests/integration/task-hub-static-guards.test.ts",
@@ -466,7 +500,38 @@ describe("task-panel focused test gate", () => {
     }
   });
 
-  it("keeps package wiring and the committed manifest at 24 canonical files", () => {
+
+  it("accepts TypeScript and TSX tests without accepting other extensions", () => {
+    const value = fixture(["legacy.test.ts", "component.test.tsx"]);
+    let executions = 0;
+    const options = {
+      root: value.root,
+      manifestPath: value.manifestPath,
+      gitContext: gitContext(value.files),
+      executeVitest(root: string, expectedFiles: readonly string[]) {
+        executions += 1;
+        return { exitCode: 0, signal: null, report: reportFor(root, expectedFiles), runnerError: null };
+      },
+    };
+    try {
+      expect(runTaskPanelTestGate(options)).toMatchObject({
+        status: "passed", expectedFileCount: 2, actualFileCount: 2,
+      });
+      for (const file of ["component.test.jsx", "component.test.tsx.bak", "component.tsx"]) {
+        writeFileSync(fixtureFile(value.root, value.manifestPath), JSON.stringify({
+          schemaVersion: TASK_PANEL_TEST_MANIFEST_SCHEMA, tests: [file],
+        }));
+        expect(captureGateError(() => runTaskPanelTestGate(options)).report).toMatchObject({
+          phase: "manifest", testsStarted: false,
+        });
+      }
+      expect(executions).toBe(1);
+    } finally {
+      cleanup(value);
+    }
+  });
+
+  it("keeps package wiring and the committed V2 manifest at 30 canonical files", () => {
     const root = process.cwd();
     const packageJson = JSON.parse(
       readFileSync(join(root, "package.json"), "utf8"),
@@ -482,8 +547,9 @@ describe("task-panel focused test gate", () => {
       "node scripts/task-panel-test-gate.mjs",
     );
     expect(manifest.schemaVersion).toBe(TASK_PANEL_TEST_MANIFEST_SCHEMA);
-    expect(manifest.tests).toHaveLength(24);
-    expect(new Set(manifest.tests).size).toBe(24);
+    expect(manifest.tests).toEqual([...EXPECTED_TASK_PANEL_TESTS]);
+    expect(manifest.tests).toHaveLength(30);
+    expect(new Set(manifest.tests).size).toBe(30);
     expect(manifest.tests).toEqual([...(manifest.tests ?? [])].sort());
     for (const file of COORDINATION_PANEL_TESTS) {
       expect(manifest.tests).toContain(file);
@@ -491,16 +557,16 @@ describe("task-panel focused test gate", () => {
     expect(
       (manifest.tests ?? []).filter(
         (file) =>
-          file.includes("task-coordination") ||
+          file.includes("coordination") ||
           file === "tests/integration/task-hub-static-guards.test.ts",
       ),
     ).toEqual([...COORDINATION_PANEL_TESTS]);
-    expect(manifest.tests?.every((file) => file.endsWith(".test.ts"))).toBe(
+    expect(manifest.tests?.every((file) => /\.test\.tsx?$/u.test(file))).toBe(
       true,
     );
     expect(manifest.tests?.every((file) => !file.includes("\\"))).toBe(true);
     expect(manifest.tests).toContain(
-      "tests/integration/task-hub-session.test.ts",
+      "apps/desktop/test/v2/tasks-data/view-continuity.test.tsx",
     );
     expect(manifest.tests).not.toContain(
       "apps/desktop/test/task-draft-cache.test.ts",

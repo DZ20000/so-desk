@@ -11,11 +11,14 @@ import {
   type ProjectWorkspaceSettings,
 } from "./project-workspaces.js";
 
+import { normalizeSkillHubSettings, type SkillHubSettings } from "./skill-hub-settings.js";
+
 export const CURRENT_PERMISSION_MODEL_VERSION = 2;
 
 export interface ControlPlaneSettings {
   readonly workspaceRoot: string | null;
   readonly projectWorkspaces: ProjectWorkspaceSettings;
+  readonly skillHubs: readonly SkillHubSettings[];
   readonly permissionModelVersion: number;
   readonly permissionWorkspaceRoot: string | null;
   readonly permissionProfile: DesktopPermissionProfile;
@@ -38,6 +41,7 @@ export interface ControlPlaneSettings {
 export const DEFAULT_CONTROL_PLANE_SETTINGS: ControlPlaneSettings = {
   workspaceRoot: null,
   projectWorkspaces: EMPTY_PROJECT_WORKSPACES,
+  skillHubs: [],
   permissionModelVersion: CURRENT_PERMISSION_MODEL_VERSION,
   permissionWorkspaceRoot: null,
   permissionProfile: "observe",
@@ -218,6 +222,7 @@ export async function readControlPlaneSettings(settingsPath: string): Promise<Co
         : null;
     return {
       projectWorkspaces: normalizeProjectWorkspaceSettings(candidate.projectWorkspaces),
+      skillHubs: normalizeSkillHubSettings(candidate.skillHubs),
       workspaceRoot:
         typeof candidate.workspaceRoot === "string" && candidate.workspaceRoot.trim().length > 0
           ? resolve(candidate.workspaceRoot)

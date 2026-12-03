@@ -63,6 +63,7 @@ export interface RuntimeGatewayDrainReport extends DesktopRuntimeTrafficStatus {
 
 export interface RuntimeCutoverHostAdapter {
   trafficStatus(): DesktopRuntimeTrafficStatus | null;
+  assertResourceIdle(): void;
   quiesceTraffic(): DesktopRuntimeTrafficStatus | null;
   waitForTrafficIdle(
     expectedGeneration: number,
@@ -281,7 +282,7 @@ export class RuntimeCutoverGate {
   }
 
   admit(method: string): () => void {
-    if (CUTOVER_METHODS.has(method) || method === "shutdown") {
+    if (CUTOVER_METHODS.has(method) || method === "shutdown" || method === "maintenance.worker") {
       return () => undefined;
     }
     if (this.#controlQuiesced) {
@@ -318,6 +319,7 @@ export class RuntimeCutoverGate {
     }
     return {
       schemaVersion: DESKTOP_RUNTIME_CUTOVER_STATUS_SCHEMA_VERSION,
+      resourceDrain: "scr.runtime-resource-drain/v1",
       instanceId: this.#instanceId,
       releaseId: this.#releaseId,
       role: this.#role,
@@ -337,9 +339,9 @@ export class RuntimeCutoverGate {
   quiesce(): DesktopRuntimeCutoverStatus {
     this.#assertPromotedAuthority("quiesce");
     if (!this.#controlQuiesced) {
+      this.#adapter.quiesceTraffic();
       this.#controlQuiesced = true;
       this.#controlGeneration += 1;
-      this.#adapter.quiesceTraffic();
       this.#notifyControlWaiters();
     }
     return this.status();
@@ -362,6 +364,8 @@ export class RuntimeCutoverGate {
     ]);
     const activeGatewayRequestCount = gatewayDrain?.activeRequestCount ?? 0;
     const drained = control.drained && (gatewayDrain?.drained ?? true);
+    // An admitted start call can finish while leaving a background resource behind.
+    if (drained) this.#adapter.assertResourceIdle();
     const timedOut = control.timedOut || (gatewayDrain?.timedOut ?? false);
     const interrupted =
       control.interrupted || (gatewayDrain?.interrupted ?? false);

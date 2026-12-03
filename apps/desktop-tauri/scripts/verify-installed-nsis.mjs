@@ -9,6 +9,7 @@ import {
   verifyInstallerPackage,
 } from "./installer-package.mjs";
 import { escapePowerShellLiteral, runPowerShell } from "./portable-launcher.mjs";
+import { verifyMaintenanceResources } from "./maintenance-resources.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const defaultManifestPath = resolve(
@@ -271,6 +272,9 @@ try {
     ["runtime-host", parseRuntimeDescriptor(runtimeManifest.runtimeHost, "Runtime Host")],
     ["host-guardian", parseRuntimeDescriptor(runtimeManifest.hostGuardian, "Host Guardian")],
     ["native-agent", parseRuntimeDescriptor(runtimeManifest.nativeAgent, "Native Agent")],
+    ...(runtimeManifest.shellWatchdog === undefined ? [] : [
+      ["shell-watchdog", parseRuntimeDescriptor(runtimeManifest.shellWatchdog, "Shell watchdog")],
+    ]),
   ];
   for (const [role, descriptor] of descriptors) {
     const path = containedInstalledPath(installRoot, descriptor.path, `${role} path`);
@@ -290,6 +294,10 @@ try {
 } catch (error) {
   problems.push(error instanceof Error ? error.message : String(error));
 }
+
+const maintenance = await verifyMaintenanceResources(installRoot, runtimeManifest);
+runtimeComponentChecks.push(...maintenance.componentChecks);
+problems.push(...maintenance.problems);
 
 const escapedExecutable = escapePowerShellLiteral(installedExecutable);
 const escapedInstallRoot = escapePowerShellLiteral(installRoot);

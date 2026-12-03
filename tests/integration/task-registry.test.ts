@@ -61,13 +61,13 @@ describe("task registry", () => {
     expect(snapshot.projects[0]).toMatchObject({
       name: "Feature A",
       root: resolve(nested),
-      status: "active",
+      status: "idle",
       taskCount: 2,
-      activeTaskCount: 2,
+      activeTaskCount: 0,
       attentionTaskCount: 0,
       onlineAgentCount: 2,
     });
-    expect(snapshot.projects[0]?.tasks[0]).toMatchObject({
+    expect(snapshot.projects[0]?.tasks.find(task => task.id === first.id)).toMatchObject({
       id: first.id,
       title: "Build task and Agent hub",
       currentStep: "Create persistence model",
@@ -77,51 +77,30 @@ describe("task registry", () => {
     registry.close();
   });
 
-  it("rejects Agent projects outside the authorized workspace", async () => {
+  it("groups a Task outside the execution workspace without authorizing that directory", async () => {
     const { root, workspace, registry } = await fixture();
     const outside = join(root, "outside");
     await mkdir(outside, { recursive: true });
-    expect(() =>
-      registry.createTask(
-        {
-          projectRoot: outside,
-          title: "Escape",
-        },
-        "chatgpt-web",
-        workspace,
-      ),
-    ).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
+    const task = registry.createTask({ projectRoot: outside, title: "Logical project" }, "chatgpt-web", workspace);
+    expect(task.projectRoot).toBe(outside);
+    expect(registry.taskForWorkspace(task.id, workspace).id).toBe(task.id);
+    expect(() => registry.taskForWorkspace(task.id, outside)).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
     registry.close();
   });
 
-  it("requires project roots to be existing directories", async () => {
+  it("accepts a logical project before its directory exists without making it executable", async () => {
     const { workspace, registry } = await fixture();
-    expect(() =>
-      registry.createTask(
-        {
-          projectRoot: join(workspace, "missing-project"),
-          title: "Missing project",
-        },
-        "chatgpt-web",
-        workspace,
-      ),
-    ).toThrowError(expect.objectContaining({ code: "INVALID_INPUT" }));
-    const filePath = join(workspace, "not-a-directory.txt");
-    await writeFile(filePath, "not a project", "utf8");
-    expect(() =>
-      registry.createTask(
-        {
-          projectRoot: filePath,
-          title: "File project",
-        },
-        "chatgpt-web",
-        workspace,
-      ),
-    ).toThrowError(expect.objectContaining({ code: "INVALID_INPUT" }));
+    const plannedRoot = join(workspace, "planned-project");
+    const task = registry.createTask({ projectRoot: plannedRoot, title: "Planned project" }, "chatgpt-web", workspace);
+    expect(task.projectRoot).toBe(plannedRoot);
+    expect(registry.taskForWorkspace(task.id, workspace).id).toBe(task.id);
+    expect(() => registry.taskForWorkspace(task.id, plannedRoot)).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
+    expect(() => registry.createTask({ projectRoot: "../relative-project", title: "Invalid project" }, "chatgpt-web", workspace))
+      .toThrowError(expect.objectContaining({ code: "INVALID_INPUT" }));
     registry.close();
   });
 
-  it("rejects a project junction or symlink that resolves outside the workspace", async () => {
+  it("keeps an outside project junction from becoming an execution grant", async () => {
     const { root, workspace, registry } = await fixture();
     const outside = join(root, "outside-real");
     const link = join(workspace, "outside-link");
@@ -140,16 +119,10 @@ describe("task registry", () => {
       }
       throw error;
     }
-    expect(() =>
-      registry.createTask(
-        {
-          projectRoot: link,
-          title: "Reparse escape",
-        },
-        "chatgpt-web",
-        workspace,
-      ),
-    ).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
+    const task = registry.createTask({ projectRoot: link, title: "Logical link" }, "chatgpt-web", workspace);
+    expect(task.projectRoot).toBe(link);
+    expect(registry.taskForWorkspace(task.id, workspace).id).toBe(task.id);
+    expect(() => registry.taskForWorkspace(task.id, outside)).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
     registry.close();
   });
 
@@ -213,7 +186,7 @@ describe("task registry", () => {
     registry.close();
   });
 
-  it("derives Agent presence and project attention from heartbeat age", async () => {
+  it("derives connection presence without manufacturing execution or operator action", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-08-20T00:00:00.000Z"));
     const { workspace, registry } = await fixture();
@@ -226,7 +199,7 @@ describe("task registry", () => {
 
     vi.setSystemTime(new Date("2026-08-20T00:02:00.000Z"));
     expect(registry.requiredTask(task.id).agent.presence).toBe("stale");
-    expect(registry.snapshot().projects[0]?.status).toBe("attention");
+    expect(registry.snapshot().projects[0]).toMatchObject({ status: "idle", activeTaskCount: 0, attentionTaskCount: 0 });
 
     vi.setSystemTime(new Date("2026-08-20T00:10:00.000Z"));
     expect(registry.requiredTask(task.id).agent.presence).toBe("offline");
@@ -347,7 +320,7 @@ describe("task registry", () => {
     registry.close();
   });
 
-  it("allows descendant names beginning with dots but rejects true parent escapes", async () => {
+  it("keeps dotted and parent project identities separate from the execution grant", async () => {
     const { workspace, registry } = await fixture();
     const dottedRoot = join(workspace, "..project-cache");
     await mkdir(dottedRoot, { recursive: true });
@@ -362,16 +335,9 @@ describe("task registry", () => {
     expect(dotted.projectRoot).toBe(resolve(workspace, "..project-cache"));
     const outside = resolve(workspace, "..", "outside");
     await mkdir(outside, { recursive: true });
-    expect(() =>
-      registry.createTask(
-        {
-          projectRoot: outside,
-          title: "Outside",
-        },
-        "chatgpt-web",
-        workspace,
-      ),
-    ).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
+    const grouped = registry.createTask({ projectRoot: outside, title: "Outside" }, "chatgpt-web", workspace);
+    expect(grouped.projectRoot).toBe(outside);
+    expect(() => registry.taskForWorkspace(grouped.id, outside)).toThrowError(expect.objectContaining({ code: "PATH_ESCAPE" }));
     registry.close();
   });
 
@@ -513,7 +479,7 @@ describe("task registry", () => {
     });
     expect(inferred.id).not.toBe(waiting.id);
     expect(inferred.source).toBe("inferred");
-    expect(registry.requiredTask(waiting.id).lastActivityLabel).toBeNull();
+    expect(registry.requiredTask(waiting.id).lastActivityLabel).toBe(waiting.lastActivityLabel);
     registry.close();
   });
 
@@ -666,7 +632,7 @@ describe("task registry", () => {
     });
     expect(attached.id).toBe(explicit.id);
     expect(attached.lastActivityLabel).toBe("Continue explicit work");
-    expect(registry.requiredTask(inferred.id).lastActivityLabel).toBeNull();
+    expect(registry.requiredTask(inferred.id).lastActivityLabel).toBe("Task plan updated");
     registry.close();
   });
 
@@ -899,8 +865,8 @@ describe("task registry", () => {
     expect(attached.source).toBe("inferred");
     expect(attached.id).not.toBe(first.id);
     expect(attached.id).not.toBe(second.id);
-    expect(registry.requiredTask(first.id).lastActivityLabel).toBeNull();
-    expect(registry.requiredTask(second.id).lastActivityLabel).toBeNull();
+    expect(registry.requiredTask(first.id).lastActivityLabel).toBe(first.lastActivityLabel);
+    expect(registry.requiredTask(second.id).lastActivityLabel).toBe(second.lastActivityLabel);
     registry.close();
   });
 

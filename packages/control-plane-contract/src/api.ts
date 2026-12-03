@@ -1,3 +1,5 @@
+import type { DesktopTaskArchiveFilter, DesktopTaskOrganizationCommand, DesktopTaskOrganizationResult } from "./task-organization.js";
+import type { TaskContinuationDesktopApi } from "./task-continuation.js";
 import type { DesktopApprovalOpenResult, DesktopPendingApproval } from "./approvals.js";
 import type { DesktopConnectionCopyResult } from "./connection.js";
 import type {
@@ -24,6 +26,11 @@ import type {
 import type {
   DesktopTaskDetail,
   DesktopTaskWorkspaceSnapshot,
+  DesktopTaskWorkspaceSearch,
+  DesktopTaskAttachmentCapabilities,
+  DesktopTaskAttachmentBatch,
+  DesktopTaskAttachmentInspection,
+  DesktopTaskUserMessageWithAttachmentsInput,
 } from "./tasks.js";
 import type { TaskCoordinationOperatorInbox } from "./task-coordination.js";
 import type { DesktopDirectToolName } from "./tools.js";
@@ -34,7 +41,11 @@ import type {
   RuntimeCandidateUpdateStatus,
 } from "./runtime-candidate-update.js";
 
-export interface SovereignDesktopApi {
+export interface SovereignDesktopApi extends TaskContinuationDesktopApi {
+  /** Revocation only. Approval stays in the separate native authorization helper. */
+  readonly cancelElevation?: (requestId: string, stopRunning?: boolean, expectedTaskId?: string) => Promise<import("./elevation.js").ElevationRequestView>;
+  readonly listModels?: () => Promise<{ readonly models: readonly { readonly id: string }[] }>;
+  readonly sendModelText?: (model: string, text: string) => Promise<{ readonly text: string }>;
   readonly getState: () => Promise<DesktopRuntimeState>;
   readonly chooseWorkspace: () => Promise<DesktopRuntimeState>;
   readonly readProjectWorkspaces: (projectId: string) => Promise<DesktopProjectWorkspaces>;
@@ -61,12 +72,18 @@ export interface SovereignDesktopApi {
   readonly getTaskWorkspace: (
     offset?: number,
     limit?: number,
+    archiveFilter?: DesktopTaskArchiveFilter,
+    search?: DesktopTaskWorkspaceSearch,
   ) => Promise<DesktopTaskWorkspaceSnapshot>;
+  /** Absent in older transports. Only the trusted workbench may organize tasks. */
+  readonly organizeTasks?: (input: DesktopTaskOrganizationCommand) => Promise<DesktopTaskOrganizationResult>;
   readonly getTaskDetail: (
     taskId: string,
     messageLimit?: number,
-    beforeSequence?: number,
+    beforeSequence?: number | string,
   ) => Promise<DesktopTaskDetail>;
+  /** Opens a URL already linked to this Task from the trusted workbench. */
+  readonly openRelatedConversation?: (taskId: string, url: string) => Promise<void>;
   readonly getTaskCoordinationInbox: (
     taskId: string,
     beforeSequence?: number,
@@ -75,6 +92,17 @@ export interface SovereignDesktopApi {
   readonly sendTaskUserMessage: (
     taskId: string,
     content: string,
+  ) => Promise<DesktopTaskDetail>;
+  /** Optional to keep text-only older transports usable; attachments require a versioned handshake. */
+  readonly getTaskAttachmentCapabilities?: () => Promise<DesktopTaskAttachmentCapabilities>;
+  readonly chooseTaskAttachments?: (taskId: string) => Promise<DesktopTaskAttachmentBatch>;
+  readonly pasteTaskAttachments?: (taskId: string) => Promise<DesktopTaskAttachmentBatch>;
+  readonly previewTaskImage?: (taskId: string, attachmentId: string, offsetBytes?: number, sourceTaskId?: string) => Promise<import("./task-reply.js").TaskImagePreview>;
+  readonly inspectTaskAttachments?: (
+    taskId: string, attachmentIds: readonly string[], sourceTaskId?: string,
+  ) => Promise<readonly DesktopTaskAttachmentInspection[]>;
+  readonly sendTaskUserMessageWithAttachments?: (
+    input: DesktopTaskUserMessageWithAttachmentsInput,
   ) => Promise<DesktopTaskDetail>;
   readonly invokeTool: <T = unknown>(
     toolName: DesktopDirectToolName,

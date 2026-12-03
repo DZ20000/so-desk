@@ -1,4 +1,9 @@
+import { createTaskReadTools } from "./task-read-tools.js";
+import { createTaskListTool } from "./task-list-tool.js";
+import { taskRelatedConversationProperty, taskRelatedConversationSchema } from "./task-related-conversations.js";
 import { z } from "zod";
+import { RuntimeError } from "@sovereign/runtime-core";
+import { taskReplyInputSchema } from "./task-reply.js";
 
 import type {
   DesktopTaskCategory,
@@ -80,7 +85,7 @@ function taskProperties(): Readonly<
   Record<string, Readonly<Record<string, unknown>>>
 > {
   return {
-    projectRoot: { type: "string", minLength: 1, maxLength: 4_096 },
+    projectRoot: { type: "string", minLength: 1, maxLength: 4_096, description: "Logical project directory for grouping this Task; this does not authorize filesystem or process access." },
     projectName: { type: "string", minLength: 1, maxLength: 160 },
     title: { type: "string", minLength: 1, maxLength: 200 },
     category: {
@@ -147,6 +152,7 @@ function taskProperties(): Readonly<
     agentId: { type: "string", minLength: 1, maxLength: 128 },
     agentName: { type: "string", minLength: 1, maxLength: 160 },
     idempotencyKey: { type: "string", minLength: 1, maxLength: 256 },
+    relatedConversation: taskRelatedConversationProperty,
   };
 }
 
@@ -156,40 +162,9 @@ export function createTaskTools(
   defaultWorkspaceId: string,
 ): readonly RuntimeToolDefinition[] {
   const workspace = (): string => defaultWorkspaceId;
+  // Task metadata follows its authenticated owner. Execution directory grants are separate.
   return [
-    defineTool(
-      {
-        name: "tasks.list",
-        version: "1.0.0",
-        title: "List projects and tasks",
-        description:
-          "List one bounded page of project cards and compact task summaries across this principal's projects, independent of the current workspace. Includes status, progress, Agent presence and unread user messages. Follow nextOffset until null.",
-        category: "tasks",
-        requiredCapabilities: ["tasks.read"],
-        sideEffect: "read",
-        destructive: false,
-        permissionLevel: "observe",
-        approvalMode: "none",
-        inputSchema: objectSchema(
-          {
-            offset: { type: "integer", minimum: 0, maximum: 500 },
-            limit: { type: "integer", minimum: 1, maximum: 100 },
-          },
-          [],
-        ),
-      },
-      {
-        offset: z.number().int().min(0).max(500).optional(),
-        limit: z.number().int().min(1).max(100).optional(),
-      },
-      ({ principal }, input) =>
-        registry.snapshotForPrincipal(
-          principal.id,
-          input.offset ?? 0,
-          input.limit ?? 64,
-        ),
-      workspace,
-    ),
+    createTaskListTool(registry, defaultWorkspaceId),
     defineTool(
       {
         name: "tasks.inbox",
@@ -223,46 +198,14 @@ export function createTaskTools(
         ),
       workspace,
     ),
-    defineTool(
-      {
-        name: "tasks.get",
-        version: "1.0.0",
-        title: "Read task detail",
-        description:
-          "Read one task owned by this principal, independent of the current workspace, with progress, steps, Agent heartbeat state and a byte-bounded latest conversation window. Use tasks.messages.list for older messages when messagesTruncated is true.",
-        category: "tasks",
-        requiredCapabilities: ["tasks.read"],
-        sideEffect: "read",
-        destructive: false,
-        permissionLevel: "observe",
-        approvalMode: "none",
-        inputSchema: objectSchema(
-          {
-            taskId: { type: "string", minLength: 1, maxLength: 128 },
-            messageLimit: { type: "integer", minimum: 1, maximum: 500 },
-          },
-          ["taskId"],
-        ),
-      },
-      {
-        taskId: z.string().min(1).max(128),
-        messageLimit: z.number().int().min(1).max(500).optional(),
-      },
-      ({ principal }, input) =>
-        registry.detailForPrincipal(
-          input.taskId,
-          principal.id,
-          input.messageLimit ?? 200,
-        ),
-      workspace,
-    ),
+    ...createTaskReadTools(registry, defaultWorkspaceId),
     defineTool(
       {
         name: "tasks.create",
         version: "1.0.0",
-        title: "Create or claim task",
+        title: "Create a task for one user goal",
         description:
-          "Create a project task for the executing Agent. Use an idempotency key to claim the same task safely after reconnecting.",
+          "Create one project task per user goal. Project grouping is independent of this connection's authorized execution workspace. Keep small steps, checks and retries in the existing Task. Reuse the same task ID and idempotency key after reconnecting; a matching archived task must be restored explicitly.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -286,6 +229,7 @@ export function createTaskTools(
         agentId: z.string().min(1).max(128).optional(),
         agentName: z.string().min(1).max(160).optional(),
         idempotencyKey: z.string().min(1).max(256).optional(),
+        relatedConversation: taskRelatedConversationSchema.optional(),
       },
       ({ principal, sessionId }, input) =>
         registry.createTask(
@@ -320,6 +264,7 @@ export function createTaskTools(
               minLength: 1,
               maxLength: 128,
             },
+            relatedConversation: taskRelatedConversationProperty,
           },
           ["taskId", "agentId", "agentName"],
         ),
@@ -334,13 +279,10 @@ export function createTaskTools(
           .max(128)
           .nullable()
           .optional(),
+        relatedConversation: taskRelatedConversationSchema.optional(),
       },
       ({ principal, sessionId }, input) => {
-        registry.taskForPrincipalWorkspace(
-          input.taskId,
-          defaultProjectRoot,
-          principal.id,
-        );
+        registry.taskForPrincipal(input.taskId, principal.id);
         return registry.claimTask(
           input as DesktopTaskClaimInput,
           principal.id,
@@ -430,11 +372,7 @@ export function createTaskTools(
         agentName: z.string().min(1).max(160).optional(),
       },
       ({ principal, sessionId }, input) => {
-        registry.taskForPrincipalWorkspace(
-          input.taskId,
-          defaultProjectRoot,
-          principal.id,
-        );
+        registry.taskForPrincipal(input.taskId, principal.id);
         return registry.updateTask(
           input as DesktopTaskUpdateInput,
           principal.id,
@@ -470,15 +408,12 @@ export function createTaskTools(
         agentId: z.string().min(1).max(128),
         agentName: z.string().min(1).max(160).optional(),
       },
-      ({ principal }, input) => {
-        registry.taskForPrincipalWorkspace(
-          input.taskId,
-          defaultProjectRoot,
-          principal.id,
-        );
+      ({ principal, sessionId }, input) => {
+        registry.taskForPrincipal(input.taskId, principal.id);
         return registry.unassignTask(
           input as DesktopTaskUnassignInput,
           principal.id,
+          sessionId,
         );
       },
       workspace,
@@ -522,6 +457,7 @@ export function createTaskTools(
               minimum: 0,
               maximum: Number.MAX_SAFE_INTEGER,
             },
+            relatedConversation: taskRelatedConversationProperty,
           },
           ["taskId", "agentId"],
         ),
@@ -541,13 +477,10 @@ export function createTaskTools(
           .min(0)
           .max(Number.MAX_SAFE_INTEGER)
           .optional(),
+        relatedConversation: taskRelatedConversationSchema.optional(),
       },
       ({ principal, sessionId }, input) => {
-        registry.taskForPrincipalWorkspace(
-          input.taskId,
-          defaultProjectRoot,
-          principal.id,
-        );
+        registry.taskForPrincipal(input.taskId, principal.id);
         return registry.heartbeat(
           input as DesktopTaskHeartbeatInput,
           principal.id,
@@ -559,10 +492,10 @@ export function createTaskTools(
     defineTool(
       {
         name: "tasks.messages.list",
-        version: "1.0.0",
+        version: "2.1.0",
         title: "Read task messages",
         description:
-          "Read a byte-bounded conversation page for a task owned by this principal, independent of the current workspace. Continue from the last returned sequence when fewer messages than requested are returned.",
+          "Read a byte-bounded history page for this principal. By default includes complete merged history; continue with nextCursor, or use cursor=start. Explicit afterSequence reads only this Task and cannot be combined with cursor. Optional authorAgentId selects one exact stored author; latest=true reads their newest limit messages (or everyone’s latest when author is omitted), in chronological order, with nextCursor continuing to earlier history. Keep the same selection when following the cursor. Selection cannot combine with afterSequence, never grants Task access and never acknowledges messages. The response echoes selection; history counts cover the full authorized source set.",
         category: "tasks",
         requiredCapabilities: ["tasks.read"],
         sideEffect: "read",
@@ -572,6 +505,9 @@ export function createTaskTools(
         inputSchema: objectSchema(
           {
             taskId: { type: "string", minLength: 1, maxLength: 128 },
+            authorAgentId: { type: "string", minLength: 1, maxLength: 128 },
+            latest: { type: "boolean", default: false },
+            cursor: { type: "string", minLength: 1, maxLength: 2_048 },
             afterSequence: {
               type: "integer",
               minimum: 0,
@@ -584,6 +520,9 @@ export function createTaskTools(
       },
       {
         taskId: z.string().min(1).max(128),
+        authorAgentId: z.string().min(1).max(128).optional(),
+        latest: z.boolean().optional(),
+        cursor: z.string().min(1).max(2_048).optional(),
         afterSequence: z
           .number()
           .int()
@@ -592,9 +531,9 @@ export function createTaskTools(
           .optional(),
         limit: z.number().int().min(1).max(500).optional(),
       },
-      ({ principal }, input) => {
-        registry.taskForPrincipal(input.taskId, principal.id);
-        return registry.listMessages(input as DesktopTaskMessageListInput);
+      ({ principal, sessionId }, input) => {
+        registry.taskForReader(input.taskId, principal.id, sessionId);
+        return registry.readMessagePage(input as DesktopTaskMessageListInput);
       },
       workspace,
     ),
@@ -604,7 +543,7 @@ export function createTaskTools(
         version: "1.0.0",
         title: "Send task message",
         description:
-          "Send an assistant message into this Task's operator-visible conversation. agentId must match the current Task owner. This is not an inter-Task channel; use tasks.coordination.send for Agent-to-Agent coordination.",
+          "Send an assistant message into this Task's operator-visible conversation. Put deliverables in the established project directory under existing project rules. Lead with the observable outcome, actual verification and any action needed from the user. Keep technical paths, digests, tool envelopes, session/run/frame/receipt IDs, command output and long logs in existing Task technical records, attachments or a technical-details tab; show them only when explicitly requested, except an actionable location genuinely needed when no established output location is known. Do not repeat known project paths. agentId must match the current Task owner or this session’s explicitly approved contributor identity. Contributor messages preserve the owner and its global ACK. This is not an inter-Task channel; use tasks.coordination.send for Agent-to-Agent coordination. Optional blocks let you compose and reorder Markdown, tabs, image previews and choice questions. Keep content as a readable plain-text fallback. Image blocks accept existing attachmentId values, or a workspace-relative path for a generated PNG/JPEG/WebP inside the authorized execution workspace. Paths require files.read and are converted to authorized attachment IDs before saving. Choices send one user answer into this same Task; do not include executable HTML or remote image URLs.",
         category: "tasks",
         requiredCapabilities: ["tasks.write"],
         sideEffect: "write",
@@ -617,6 +556,7 @@ export function createTaskTools(
             content: { type: "string", minLength: 1, maxLength: 8_000 },
             agentId: { type: "string", minLength: 1, maxLength: 128 },
             agentName: { type: "string", minLength: 1, maxLength: 160 },
+            blocks: z.toJSONSchema(taskReplyInputSchema, { unrepresentable: "any" }),
           },
           ["taskId", "content", "agentId"],
         ),
@@ -624,15 +564,18 @@ export function createTaskTools(
       {
         taskId: z.string().min(1).max(128),
         content: z.string().min(1).max(8_000),
+        blocks: taskReplyInputSchema.optional(),
         agentId: z.string().min(1).max(128),
         agentName: z.string().min(1).max(160).optional(),
       },
       ({ principal, sessionId }, input) => {
-        registry.taskForPrincipalWorkspace(
-          input.taskId,
-          defaultProjectRoot,
-          principal.id,
-        );
+        if (input.content.startsWith("SOVEREIGN_TASK_CONTEXT_SUMMARY") && input.blocks !== undefined) throw new RuntimeError("INVALID_INPUT", "Stage summary compatibility submission does not accept reply blocks.", 400);
+        if (input.blocks) {
+          if (input.blocks.some(b => b.type === "image" && "path" in b || b.type === "tabs" && b.tabs.some(t => t.blocks.some(l => l.type === "image" && "path" in l))) && !principal.capabilities.has("files.read")) {
+            throw new RuntimeError("POLICY_DENIED", "Publishing workspace image output requires files.read.", 403);
+          }
+          return registry.addAgentReply(input.taskId, input.content, input.agentId, input.agentName, principal.id, sessionId, defaultProjectRoot, input.blocks);
+        }
         return registry.addAgentMessage(
           input.taskId,
           input.content,

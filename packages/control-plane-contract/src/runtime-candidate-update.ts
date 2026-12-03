@@ -6,6 +6,8 @@ export const RUNTIME_CANDIDATE_ACTIVATION_RECEIPT_SCHEMA_VERSION =
   "scr.runtime-candidate-activation-receipt/v1" as const;
 
 export interface RuntimeCandidateUpdateStatus {
+  /** Selected signed handler subset, reapplied at startup; separate from the Host release. */
+  readonly selectedToolDefinitionsReleaseId?: string | null;
   readonly schemaVersion: typeof RUNTIME_CANDIDATE_UPDATE_STATUS_SCHEMA_VERSION;
   readonly enabled: boolean;
   readonly busy: boolean;
@@ -28,6 +30,9 @@ export interface RuntimeCandidateInstallReceipt {
 }
 
 export interface RuntimeCandidateActivationReceipt {
+  readonly activationScope?: "tool-definitions";
+  readonly lifetime?: "managed-reapply";
+  readonly runtimeReplaced?: false;
   readonly schemaVersion: typeof RUNTIME_CANDIDATE_ACTIVATION_RECEIPT_SCHEMA_VERSION;
   readonly receiptId: string;
   readonly releaseId: string;

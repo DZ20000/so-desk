@@ -4,6 +4,8 @@ import { lstat, readFile, realpath, rename, stat, writeFile } from "node:fs/prom
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
+import { verifyMaintenanceResources } from "./maintenance-resources.mjs";
+
 const execFileAsync = promisify(execFile);
 const COMMIT_PATTERN = /^[a-f0-9]{40}$/u;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
@@ -247,6 +249,11 @@ export async function verifyPortablePackage(portableRoot, manifestValue = undefi
     }
   }
 
+  const maintenance = await verifyMaintenanceResources(portableRoot, manifest?.runtime, {
+    components: Array.isArray(manifest?.components) ? manifest.components : [],
+  });
+  problems.push(...maintenance.problems);
+
   if (manifest?.totalBytes !== totalBytes) {
     problems.push(`portable totalBytes mismatch: expected ${String(manifest?.totalBytes)}, actual ${totalBytes}`);
   }
@@ -271,6 +278,7 @@ export async function verifyPortablePackage(portableRoot, manifestValue = undefi
     productVersion: manifest?.product?.version ?? null,
     totalBytes,
     componentChecks,
+    maintenance,
     problems,
   };
 }

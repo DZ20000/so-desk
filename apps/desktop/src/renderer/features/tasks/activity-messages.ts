@@ -1,0 +1,30 @@
+import { defineMessages } from "../../i18n/index.js";
+
+const messages = defineMessages({
+  "tasks.activity.owner": { en: "{name}", "zh-CN": "{name}" },
+  "tasks.activity.unassigned": { en: "No Agent assigned", "zh-CN": "尚未认领" },
+  "tasks.activity.report": { en: "Latest report · {name} · {ago}", "zh-CN": "最近报告 · {name} · {ago}" },
+  "tasks.activity.reportBy": { en: "{name} · {ago}", "zh-CN": "{name} · {ago}" },
+  "tasks.activity.authorUnknown": { en: "Unknown author", "zh-CN": "作者未记录" },
+  "tasks.activity.timeUnknown": { en: "Time not recorded", "zh-CN": "时间未记录" },
+  "tasks.activity.noReport": { en: "No progress reported yet", "zh-CN": "还没有进展报告" },
+  "tasks.activity.emptyReport": { en: "This report has no text", "zh-CN": "这条报告没有正文" },
+  "tasks.activity.reportedStep": { en: "Agent-reported step · no recent report", "zh-CN": "Agent 自报步骤 · 暂无最近报告" },
+  "tasks.activity.nowStep": { en: "Current step: {label}", "zh-CN": "当前步骤：{label}" },
+  "tasks.activity.ownerReportPending": { en: "No new report from the current Agent", "zh-CN": "接管后尚无新报告" },
+  "tasks.activity.longInactive": { en: "No recent activity", "zh-CN": "很久没动静" },
+  "tasks.activity.open": { en: "Open conversation", "zh-CN": "打开对话" },
+  "tasks.activity.steps": { en: "Steps", "zh-CN": "步骤" },
+  "tasks.activity.stepCount": { en: "Steps {resolved}/{total}", "zh-CN": "步骤 {resolved}/{total}" },
+  "tasks.activity.stepHeading": { en: "Steps · {resolved}/{total} done", "zh-CN": "步骤 · 已处理 {resolved}/{total}" },
+  "tasks.activity.stepsLoading": { en: "Loading steps…", "zh-CN": "正在读取步骤…" },
+  "tasks.activity.stepsFailed": { en: "Steps could not be loaded.", "zh-CN": "步骤没能读取。" },
+  "tasks.activity.stepsEmpty": { en: "No steps have been provided.", "zh-CN": "尚未提供步骤。" },
+  "tasks.activity.retry": { en: "Retry", "zh-CN": "重试" },
+  "tasks.activity.step.pending": { en: "To do", "zh-CN": "待做" },
+  "tasks.activity.step.running": { en: "Current", "zh-CN": "当前" },
+  "tasks.activity.step.succeeded": { en: "Completed", "zh-CN": "已完成" },
+  "tasks.activity.step.failed": { en: "Failed", "zh-CN": "失败" },
+  "tasks.activity.step.skipped": { en: "Skipped", "zh-CN": "已跳过" },
+});
+export const useTaskActivityT = messages.useT;

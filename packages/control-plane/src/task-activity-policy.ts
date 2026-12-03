@@ -1,0 +1,47 @@
+const TASK_ACTIVITY_IGNORED_TOOLS = new Set([
+  "tasks.list",
+  "tasks.inbox",
+  "tasks.get",
+  "tasks.events.wait",
+  "tasks.create",
+  "tasks.claim",
+  "tasks.unassign",
+  "tasks.update",
+  "tasks.heartbeat",
+  "tasks.messages.list",
+  "tasks.message.send",
+  "tasks.participants.request", "tasks.participants.manage", "tasks.participants.list", "tasks.participants.check_in",
+  "tasks.context.summary.pending", "tasks.context.summary.submit",
+  "tasks.coordination.directory",
+  "tasks.coordination.pending",
+  "tasks.coordination.send",
+  "tasks.coordination.broadcast",
+  "tasks.coordination.inbox",
+  "tasks.coordination.outbox",
+  "tasks.coordination.thread",
+  "tasks.coordination.acknowledge",
+  "tasks.coordination.acknowledgeThrough",
+  "tasks.coordination.reply",
+  "tasks.coordination.cancel",
+  "system.info",
+  "system.capabilities",
+  "system.manifest",
+  "system.audit_receipts",
+  "runs.list",
+  "runs.get",
+  "runs.wait",
+  "workspace.list",
+  "terminal.session.list",
+  "terminal.session.read",
+  "browser.capabilities",
+  "browser.session.list",
+  "computer.capabilities",
+  "python.capabilities",
+  "workflow.templates",
+]);
+
+
+export function isTaskActivityIgnoredTool(toolName: string): boolean {
+  return TASK_ACTIVITY_IGNORED_TOOLS.has(toolName);
+}
+

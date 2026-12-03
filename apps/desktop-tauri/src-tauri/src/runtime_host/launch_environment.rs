@@ -9,14 +9,15 @@ const REGISTERED_CONNECTION_OWNER_ENV: &str = "SCR_RUNTIME_REGISTERED_CONNECTION
 
 pub(super) fn registered_connection_owner_eligible(
     debug_build: bool,
+    default_profile: bool,
     mut environment_names: impl Iterator<Item = OsString>,
 ) -> bool {
-    !debug_build
+    !debug_build && default_profile
         && !environment_names.any(|name| {
             let name = name.to_string_lossy().to_ascii_uppercase();
             matches!(
                 name.as_str(),
-                "SCR_USER_DATA_PATH"
+                "SCR_UI_ACCEPTANCE_ROOT"
                     | "SCR_SMOKE_REPORT_PATH"
                     | "SCR_APPROVAL_SMOKE_REPORT_PATH"
                     | "SCR_HOST_GUARDIAN_INTEGRATION_DIR"
@@ -74,7 +75,7 @@ mod tests {
     use std::{ffi::OsStr, path::PathBuf};
 
     fn eligible(debug_build: bool, names: &[&str]) -> bool {
-        registered_connection_owner_eligible(debug_build, names.iter().map(OsString::from))
+        registered_connection_owner_eligible(debug_build, true, names.iter().map(OsString::from))
     }
 
     fn options() -> RuntimeHostLaunchOptions {
@@ -106,8 +107,11 @@ mod tests {
             &["SystemRoot", REGISTERED_CONNECTION_OWNER_ENV]
         ));
         assert!(!eligible(true, &[]));
+        assert!(eligible(false, &["SCR_USER_DATA_PATH"]));
+        assert!(!registered_connection_owner_eligible(false, false, ["SCR_USER_DATA_PATH"].into_iter().map(OsString::from)));
+        assert!(!registered_connection_owner_eligible(false, false, std::iter::empty()));
         for name in [
-            "SCR_USER_DATA_PATH",
+            "SCR_UI_ACCEPTANCE_ROOT",
             "SCR_SMOKE_REPORT_PATH",
             "SCR_APPROVAL_SMOKE_REPORT_PATH",
             "SCR_HOST_GUARDIAN_INTEGRATION_DIR",
