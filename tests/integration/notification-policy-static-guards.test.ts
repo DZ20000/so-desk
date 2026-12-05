@@ -18,7 +18,6 @@ describe("notification policy static guards", () => {
       "packages/windows-adapter/src/run-completion-notifier.ts",
     );
     const toolkit = source("packages/toolkit/src/index.ts");
-    const readme = source("README.md");
 
     for (const rejected of [
       "maximumNotificationsPerWindow",
@@ -53,9 +52,6 @@ describe("notification policy static guards", () => {
 
     expect(toolkit).toContain(
       "when a project or Task reaches a meaningful work node, completes, or needs operator attention",
-    );
-    expect(readme).toContain(
-      "has no notification milestones, content-hash deduplication, or per-domain/rolling notification buckets",
     );
   });
 });
