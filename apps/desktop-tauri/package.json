@@ -66,11 +66,11 @@
   },
   "devDependencies": {
     "@sovereign/update-core": "workspace:*",
-    "@tauri-apps/cli": "2.11.4",
+    "@tauri-apps/cli": "2.13.0",
     "@types/node": "^24.0.10",
     "@vitejs/plugin-react": "6.3.0",
     "typescript": "^5.9.2",
-    "vite": "8.2.4"
+    "vite": "8.4.1"
   },
   "license": "Apache-2.0"
 }
